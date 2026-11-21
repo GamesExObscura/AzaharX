@@ -26,6 +26,9 @@ with or endorsed by the Azahar team.
 - **Per-game fixes.** Each fix switches on only for the games that need it, so
   every other game runs exactly as it does on Azahar. The fixes are listed in
   `src/common/hacks/hack_list.cpp`, with the reason for each one.
+- **DS cartridge files for Pokemon transfers.** **Tools → Set DS Cartridge…**
+  selects a Gen 5 `.nds` and automatically finds its matching save for the local
+  Bank/Transporter patch workflow. See [setup and save handling](POKEMON_TRANSFERS.md).
 - **Skylanders portal emulation.** Use **Tools → Manage Skylanders** to load and
   swap figures while you play.
 - **Disney Infinity base emulation.** Use **Tools → Manage Disney Infinity** to
@@ -83,6 +86,8 @@ submodules.
 ## Credits
 
 - **The Azahar team**, and the Citra team before them.
+- **[Wokann](https://github.com/Wokann/bank_and_mover_offline_patch)** for the
+  separate Bank and Transporter offline patches used by the transfer workflow.
 - **Joshua de Reeper** ([deReeperJosh](https://github.com/deReeperJosh)) for
   the Skylanders portal emulation.
 - **[HubSteven](https://github.com/HubSteven)** for the Disney Infinity base

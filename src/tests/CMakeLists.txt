@@ -31,6 +31,14 @@ endif()
 
 target_link_libraries(tests PRIVATE citra_common citra_core video_core audio_core)
 target_link_libraries(tests PRIVATE ${PLATFORM_LIBRARIES} catch2 nihstro-headers Threads::Threads)
+if (ENABLE_QT)
+    target_sources(tests PRIVATE pokemon_transfer_files.cpp ../citra_qt/pokemon_transfer_files.cpp)
+    target_link_libraries(tests PRIVATE Qt6::Core)
+
+    # Console-only profile/loader probe; not part of normal builds or release packages.
+    add_executable(pokemon_profile_tool EXCLUDE_FROM_ALL pokemon_profile_tool.cpp ../citra_qt/pokemon_transfer_files.cpp)
+    target_link_libraries(pokemon_profile_tool PRIVATE citra_common citra_core video_core audio_core Qt6::Core ${PLATFORM_LIBRARIES} Threads::Threads)
+endif()
 
 if (ENABLE_LIBRETRO)
     target_link_libraries(tests PRIVATE $<TARGET_OBJECTS:azahar_libretro_common>)

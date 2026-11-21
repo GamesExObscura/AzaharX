@@ -49,6 +49,7 @@
 #include "citra_qt/camera/qt_multimedia_camera.h"
 #include "citra_qt/camera/still_image_camera.h"
 #include "citra_qt/citra_qt.h"
+#include "citra_qt/pokemon_transfer_dialog.h"
 #include "citra_qt/compatibility_list.h"
 #include "citra_qt/configuration/config.h"
 #include "citra_qt/configuration/configure_dialog.h"
@@ -1152,6 +1153,17 @@ void GMainWindow::ConnectWidgetEvents() {
 }
 
 void GMainWindow::ConnectMenuEvents() {
+    auto* pokemon_transfers = ui->menu_Tools->addAction(tr("Set DS Cartridge…"));
+    connect(pokemon_transfers, &QAction::triggered, this, [this] {
+        if (emulation_running) {
+            QMessageBox::information(this, tr("Set DS Cartridge"), tr("Stop the current game before changing the DS cartridge."));
+            return;
+        }
+        const auto profile = QString::fromStdString(FileUtil::GetUserPath(FileUtil::UserPath::UserDir));
+        if (PokemonTransfer::SelectDsCartridge(this, profile)) {
+            statusBar()->showMessage(tr("DS cartridge set."), 5000);
+        }
+    });
     auto* link_menu = ui->menu_Tools->addMenu(tr("Wii U/3DS Link"));
     auto* enable_link = link_menu->addAction(tr("Enable Wii U/3DS link (experimental)"));
     enable_link->setCheckable(true);

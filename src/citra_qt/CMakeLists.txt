@@ -30,6 +30,10 @@ add_library(citra_qt STATIC EXCLUDE_FROM_ALL
     camera/qt_multimedia_camera.h
     citra_qt.cpp
     citra_qt.h
+    pokemon_transfer_dialog.cpp
+    pokemon_transfer_dialog.h
+    pokemon_transfer_files.cpp
+    pokemon_transfer_files.h
     configuration/config.cpp
     configuration/config.h
     configuration/configure.ui

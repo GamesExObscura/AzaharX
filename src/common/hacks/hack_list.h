@@ -403,6 +403,15 @@ enum class HackType : int {
     // permutations are deduplicated before compilation. The gate is resolved per
     // shader manager so switching to an applet does not change its behavior.
     GL_LOOPED_LIGHTING,
+    // Specialize host vertex shaders on the draw's boolean uniforms, allowing
+    // the driver to remove unused IFU/CALLU/JMPU branches (Azahar PR #2813).
+    // Enabled only for validated titles; the mode and values are part of the
+    // vertex shader key, including disk-cache reconstruction.
+    VERTEX_BOOL_SPECIALIZATION,
+    // Limit invalid PICA register diagnostics to initial samples and powers
+    // of two. Mario Golf's intro can produce hundreds of thousands of these
+    // messages; invalid writes are still ignored without changing GPU timing.
+    LIMIT_INVALID_PICA_LOGGING,
 };
 
 // Set at title load (GPU::ReportLoadingProgramID) when the

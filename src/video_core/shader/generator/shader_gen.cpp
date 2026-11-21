@@ -3,6 +3,7 @@
 // Refer to the license.txt file included.
 
 #include "common/bit_set.h"
+#include "common/hacks/hack_manager.h"
 #include "common/logging/log.h"
 #include "common/settings.h"
 #include "video_core/pica/regs_internal.h"
@@ -10,6 +11,12 @@
 #include "video_core/shader/generator/shader_gen.h"
 
 namespace Pica::Shader::Generator {
+
+bool ShouldSpecializeVertexBools(u64 title_id) {
+    using namespace Common::Hacks;
+    return hack_manager.GetHackAllowMode(HackType::VERTEX_BOOL_SPECIALIZATION, title_id,
+                                         HackAllowMode::DISALLOW) == HackAllowMode::FORCE;
+}
 
 void PicaGSConfigState::Init(const Pica::RegsInternal& regs) {
     vs_output_attributes_count = Common::BitSet<u32>(regs.vs.output_mask).Count();
@@ -44,11 +51,14 @@ std::array<PicaGSConfigState::SemanticMap, 24> PicaGSConfigState::GetSemanticMap
     return semantic_maps;
 }
 
-void PicaVSConfigState::Init(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup) {
+void PicaVSConfigState::Init(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup,
+                           bool specialize_bools) {
     setup.DoProgramCodeFixup();
     program_hash = setup.GetProgramCodeHash();
     swizzle_hash = setup.GetSwizzleDataHash();
     main_offset = regs.vs.main_offset;
+    specialize_bool_uniforms = specialize_bools;
+    bool_uniforms = specialize_bools ? static_cast<u16>(regs.vs.bool_uniforms.Value()) : 0;
 
     lighting_disable = regs.lighting.disable;
 
@@ -62,8 +72,9 @@ void PicaVSConfigState::Init(const Pica::RegsInternal& regs, Pica::ShaderSetup& 
     gs_state.Init(regs);
 }
 
-PicaVSConfig::PicaVSConfig(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup) {
-    state.Init(regs, setup);
+PicaVSConfig::PicaVSConfig(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup,
+                         bool specialize_bool_uniforms) {
+    state.Init(regs, setup, specialize_bool_uniforms);
 }
 
 PicaFixedGSConfig::PicaFixedGSConfig(const Pica::RegsInternal& regs) {

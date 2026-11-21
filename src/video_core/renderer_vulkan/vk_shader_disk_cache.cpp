@@ -38,6 +38,14 @@ namespace Vulkan {
 using namespace Pica::Shader::Generator;
 using namespace Pica::Shader;
 
+ShaderDiskCache::ShaderDiskCache(PipelineCache& _parent, u64 _title_id)
+    : specialize_vs_bools(ShouldSpecializeVertexBools(_title_id)), parent(_parent),
+      title_id(_title_id) {
+    if (specialize_vs_bools) {
+        LOG_INFO(Render_Vulkan, "Vertex boolean specialization enabled for {:016X}", title_id);
+    }
+}
+
 static VideoCore::DiskResourceLoadCallback MakeThrottledCallback(
     VideoCore::DiskResourceLoadCallback original) {
 
@@ -81,7 +89,7 @@ void ShaderDiskCache::Init(const std::atomic_bool& stop_loading,
 std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVertexShader(
     const Pica::RegsInternal& regs, Pica::ShaderSetup& setup, const VertexLayout& layout) {
 
-    PicaVSConfig config{regs, setup};
+    PicaVSConfig config{regs, setup, specialize_vs_bools};
 
     // Transfer vertex attributes to the VS config
     config.state.used_input_vertex_attributes = layout.attribute_count;

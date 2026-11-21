@@ -52,6 +52,9 @@ HackManager hack_manager = {
              .mode = HackAllowMode::DISALLOW,
              .affected_title_ids =
                  {
+                     // Mario Golf: World Tour USA: preserve the intro's multipass
+                     // draws/transfers instead of treating them as the right eye.
+                     0x00040000000DCD00,
                      // Luigi's Mansion
                      0x00040000001D1900,
                      0x00040000001D1A00,
@@ -448,6 +451,25 @@ HackManager hack_manager = {
                  },
          }},
 
+        // PR #2813 vertex specialization for the validated title allowlist.
+        {HackType::VERTEX_BOOL_SPECIALIZATION,
+         HackEntry{
+             .mode = HackAllowMode::FORCE,
+             .affected_title_ids =
+                 {
+                     0x000400000007C700, // Mario Tennis Open USA
+                     0x0004000000055F00, // Luigi's Mansion: Dark Moon USA
+                 },
+         }},
+
+        // Golf's intro produced ~404,000 invalid-register messages in 42 s.
+        // Preserve bounded diagnostics while avoiding the logging bottleneck.
+        {HackType::LIMIT_INVALID_PICA_LOGGING,
+         HackEntry{
+             .mode = HackAllowMode::FORCE,
+             .affected_title_ids = {0x00040000000DCD00}, // Mario Golf: World Tour USA
+         }},
+
         // Per-screen framebuffer config probe — see
         // HackType::FB_CONFIG_DIAG. Log-only.
         {HackType::FB_CONFIG_DIAG,
@@ -575,6 +597,9 @@ HackManager hack_manager = {
                      // Brunswick Pro Bowling: Crave logo video missing and the
                      // tap-to-continue screen frozen as a near-black ghost.
                      0x000400000004C400, // USA
+                     // Mario Golf: World Tour: preserve intro/pose presentation
+                     // even when the completed-frame heuristic reports no update.
+                     0x00040000000DCD00, // USA
                      // Pinball Hall of Fame: The Williams Collection: the
                      // bottom-screen intro video rendered solid black.
                      0x000400000004C600, // USA

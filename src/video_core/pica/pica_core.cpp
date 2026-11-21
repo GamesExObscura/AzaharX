@@ -13,6 +13,7 @@
 #include "core/core.h"
 #include "core/memory.h"
 #include "video_core/debug_utils/debug_utils.h"
+#include "video_core/pica/command_logging.h"
 #include "common/hacks/hack_manager.h"
 #include "video_core/pica/pica_core.h"
 #include "video_core/pica/vertex_loader.h"
@@ -194,6 +195,16 @@ static bool any_byte_match(u32 a, u32 b) {
 
 void PicaCore::WriteInternalReg(u32 id, u32 value, u32 mask, bool& stop_requested) {
     if (id >= RegsInternal::NUM_REGS) {
+        if (limit_invalid_register_logging) {
+            const u64 count = ++invalid_register_write_count;
+            if (ShouldReportInvalidRegisterWrite(count)) {
+                LOG_WARNING(HW_GPU,
+                            "Ignored invalid register 0x{:04X} value={:08X} mask={:X}; "
+                            "total={} (repeated reports limited)",
+                            id, value, mask, count);
+            }
+            return;
+        }
         LOG_ERROR(
             HW_GPU,
             "Commandlist tried to write to invalid register 0x{:03X} (value: {:08X}, mask: {:X})",

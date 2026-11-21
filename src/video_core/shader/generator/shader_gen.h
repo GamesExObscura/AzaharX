@@ -17,6 +17,9 @@ struct ShaderSetup;
 
 namespace Pica::Shader::Generator {
 
+// Resolved per shader manager from the per-game hack table.
+bool ShouldSpecializeVertexBools(u64 title_id);
+
 // NOTE: Changing the order impacts shader transferable and precompiled cache loading.
 enum ProgramType : u32 {
     VS = 0,
@@ -97,9 +100,12 @@ struct PicaGSConfigState {
  * PICA vertex shader.
  */
 struct PicaVSConfigState {
-    void Init(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup);
+    void Init(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup,
+              bool specialize_bool_uniforms = false);
 
     u8 lighting_disable;
+    u8 specialize_bool_uniforms;
+    u16 bool_uniforms;
     u64 program_hash;
     u64 swizzle_hash;
     u32 main_offset;
@@ -130,7 +136,8 @@ struct PicaVSConfigState {
                                    LAYOUT_HASH,
 
                                    // fields
-                                   FIELD_HASH(lighting_disable), FIELD_HASH(program_hash),
+                                   FIELD_HASH(lighting_disable), FIELD_HASH(specialize_bool_uniforms),
+                                   FIELD_HASH(bool_uniforms), FIELD_HASH(program_hash),
                                    FIELD_HASH(swizzle_hash), FIELD_HASH(main_offset),
                                    FIELD_HASH(num_outputs), FIELD_HASH(output_map),
                                    FIELD_HASH(used_input_vertex_attributes),
@@ -147,7 +154,8 @@ struct PicaVSConfigState {
  */
 struct PicaVSConfig : Common::HashableStruct<PicaVSConfigState> {
     PicaVSConfig() = default;
-    explicit PicaVSConfig(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup);
+    explicit PicaVSConfig(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup,
+                          bool specialize_bool_uniforms = false);
 };
 
 /**

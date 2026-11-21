@@ -120,7 +120,17 @@ public:
 
     void ProcessCmdList(PAddr list, u32 size, bool ignore_list);
 
+    void SetInvalidRegisterLoggingLimit(bool enable) {
+        if (limit_invalid_register_logging != enable) {
+            invalid_register_write_count = 0;
+        }
+        limit_invalid_register_logging = enable;
+    }
+
 private:
+    bool limit_invalid_register_logging{};
+    u64 invalid_register_write_count{};
+
     void InitializeRegs();
 
     void WriteInternalReg(u32 id, u32 value, u32 mask, bool& stop_requested);

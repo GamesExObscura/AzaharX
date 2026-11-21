@@ -88,7 +88,8 @@ static std::set<GLenum> GetSupportedFormats() {
 }
 
 static std::tuple<PicaVSConfig, Pica::ShaderSetup> BuildVSConfigFromRaw(
-    const ShaderDiskCacheRaw& raw, const Driver& driver, bool accurate_mul) {
+    const ShaderDiskCacheRaw& raw, const Driver& driver, bool accurate_mul,
+    bool specialize_vs_bools) {
     Pica::ProgramCode program_code{};
     Pica::SwizzleData swizzle_data{};
     std::copy_n(raw.GetProgramCode().begin(), Pica::MAX_PROGRAM_CODE_LENGTH, program_code.begin());
@@ -98,7 +99,7 @@ static std::tuple<PicaVSConfig, Pica::ShaderSetup> BuildVSConfigFromRaw(
     setup.UpdateProgramCode(program_code);
     setup.UpdateSwizzleData(swizzle_data);
 
-    return {PicaVSConfig{raw.GetRawShaderConfig(), setup}, setup};
+    return {PicaVSConfig{raw.GetRawShaderConfig(), setup, specialize_vs_bools}, setup};
 }
 
 /**
@@ -310,6 +311,10 @@ public:
         : separable(separable), programmable_vertex_shaders(separable),
           trivial_vertex_shader(driver, separable), fixed_geometry_shaders(separable),
           fragment_shaders(separable), disk_cache(title_id, separable) {
+        specialize_vs_bools = ShouldSpecializeVertexBools(title_id);
+        if (specialize_vs_bools) {
+            LOG_INFO(Render_OpenGL, "Vertex boolean specialization enabled for {:016X}", title_id);
+        }
         // Use the existing LM2-only allowlist, resolved for this shader manager's title.
         // Applets and subsequent games keep independent caches and generator settings.
         const bool lm2_gate =
@@ -379,6 +384,7 @@ public:
     // Keep the original packed Light config out of shader keys; upload it at draw time.
     using LightingUniforms = std::array<GLuint, 9 * 4>;
     bool skip_disk_cache{};
+    bool specialize_vs_bools{};
     bool dynamic_lighting{};
     bool current_dynamic_lighting{};
     LightingUniforms lighting_uniforms{};
@@ -456,7 +462,7 @@ bool ShaderProgramManager::UseProgrammableVertexShader(const Pica::RegsInternal&
                                                        Pica::ShaderSetup& setup,
                                                        bool accurate_mul) {
 
-    PicaVSConfig config{regs, setup};
+    PicaVSConfig config{regs, setup, impl->specialize_vs_bools};
     ExtraVSConfig extra = impl->CalcExtraConfig(config, accurate_mul);
 
     auto [hash, handle, result] = impl->programmable_vertex_shaders.Get(config, extra, setup);
@@ -660,7 +666,8 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
                 // we have both the binary shader and the decompiled, so inject it into the
                 // cache
                 if (raw.GetProgramType() == ProgramType::VS) {
-                    auto [conf, setup] = BuildVSConfigFromRaw(raw, driver, accurate_mul);
+                    auto [conf, setup] =
+                        BuildVSConfigFromRaw(raw, driver, accurate_mul, impl->specialize_vs_bools);
                     std::scoped_lock lock(mutex);
                     impl->programmable_vertex_shaders.Inject(conf, decomp->second.code,
                                                              std::move(shader));
@@ -767,7 +774,8 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
             // Otherwise decompile and build the shader at boot and save the result to the
             // precompiled file
             if (raw.GetProgramType() == ProgramType::VS) {
-                auto [conf, setup] = BuildVSConfigFromRaw(raw, driver, accurate_mul);
+                auto [conf, setup] =
+                    BuildVSConfigFromRaw(raw, driver, accurate_mul, impl->specialize_vs_bools);
                 ExtraVSConfig extra = impl->CalcExtraConfig(conf, accurate_mul);
                 code = GLSL::GenerateVertexShader(setup, conf, extra);
                 OGLShaderStage stage{impl->separable};

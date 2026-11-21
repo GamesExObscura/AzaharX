@@ -26,7 +26,7 @@ class PipelineCache;
 
 class ShaderDiskCache {
 public:
-    ShaderDiskCache(PipelineCache& _parent, u64 _title_id) : parent(_parent), title_id(_title_id) {}
+    ShaderDiskCache(PipelineCache& _parent, u64 _title_id);
 
     void Init(const std::atomic_bool& stop_loading,
               const VideoCore::DiskResourceLoadCallback& callback);
@@ -45,6 +45,8 @@ public:
     }
 
 private:
+    const bool specialize_vs_bools;
+
     static constexpr std::size_t SOURCE_FILE_HASH_LENGTH = 64;
     using SourceFileCacheVersionHash = std::array<u8, SOURCE_FILE_HASH_LENGTH>;
 

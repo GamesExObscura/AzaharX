@@ -571,7 +571,11 @@ std::string ShaderDiskCache::GetTransferablePath() {
 }
 
 std::string ShaderDiskCache::GetPrecompiledPath() {
-    return FileUtil::SanitizePath(GetPrecompiledShaderDir() + DIR_SEP_CHR + GetTitleID() + ".bin");
+    // Keep specialized binaries separate when a title's allowlist policy changes.
+    // Raw transferable records retain their normal name and can be regenerated.
+    const bool specialized = Pica::Shader::Generator::ShouldSpecializeVertexBools(GetProgramID());
+    return FileUtil::SanitizePath(GetPrecompiledShaderDir() + DIR_SEP_CHR + GetTitleID() +
+                                 (specialized ? "_vsbool.bin" : ".bin"));
 }
 
 std::string ShaderDiskCache::GetTransferableDir() const {

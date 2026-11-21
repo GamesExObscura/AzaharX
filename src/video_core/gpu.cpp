@@ -444,6 +444,13 @@ GraphicsDebugger& GPU::Debugger() {
 }
 
 void GPU::ApplyPerProgramSettings(u64 program_ID) {
+    const bool limit_invalid_register_logging =
+        Common::Hacks::hack_manager.OverrideBooleanSetting(
+            Common::Hacks::HackType::LIMIT_INVALID_PICA_LOGGING, program_ID, false);
+    impl->pica.SetInvalidRegisterLoggingLimit(limit_invalid_register_logging);
+    if (limit_invalid_register_logging) {
+        LOG_INFO(HW_GPU, "Limited invalid-register logging enabled for {:016X}", program_ID);
+    }
     auto hack = Common::Hacks::hack_manager.GetHack(
         Common::Hacks::HackType::ACCURATE_MULTIPLICATION, program_ID);
     bool use_accurate_mul = Settings::values.shaders_accurate_mul.GetValue();

@@ -25,6 +25,7 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     pica/geometry_pipeline.h
     pica/pica_core.cpp
     pica/pica_core.h
+    pica/command_logging.h
     pica/output_vertex.cpp
     pica/output_vertex.h
     pica/primitive_assembly.cpp

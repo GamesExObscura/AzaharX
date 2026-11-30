@@ -16,6 +16,9 @@
 #include "citra_qt/configuration/configure_input.h"
 #include "citra_qt/configuration/configure_motion_touch.h"
 #include "common/param_package.h"
+#ifdef DOUBLE_SHOT_PRIVATE
+#include "common/double_shot.h"
+#endif
 #include "core/core.h"
 #include "ui_configure_input.h"
 
@@ -74,6 +77,28 @@ static QString ButtonToText(const Common::ParamPackage& param) {
         return QObject::tr("[not set]");
     }
     const auto engine_str = param.Get("engine", "");
+    if (engine_str == "double_shot") {
+        static constexpr std::array<std::pair<unsigned, const char*>, 15> names{{
+            {0x8000, "A"}, {0x4000, "B"}, {0x2000, "X"}, {0x1000, "Y"}, {0x0200, "Up"},
+            {0x0100, "Down"}, {0x0800, "Left"}, {0x0400, "Right"}, {0x20, "L"}, {0x10, "R"},
+            {8, "Start"}, {4, "Select"}, {0x80, "ZL"}, {0x40, "ZR"}, {0x10000, "HOME"},
+        }};
+        const auto mask = static_cast<unsigned>(param.Get("mask", 0));
+        for (const auto& [code, name] : names) {
+            if (mask == code) return QObject::tr("Double Shot: %1").arg(QString::fromLatin1(name));
+        }
+#ifdef DOUBLE_SHOT_PRIVATE
+        if (mask == DoubleShot::LeftStickMask) return QObject::tr("Double Shot: L3");
+        if (mask == DoubleShot::RightStickMask) return QObject::tr("Double Shot: R3");
+        static constexpr std::array extra_names{"Touchpad", "Capture", "Paddle 1",
+                                                 "Paddle 2", "Paddle 3", "Paddle 4"};
+        for (unsigned i=0; i<extra_names.size(); ++i) {
+            if (mask == DoubleShot::ExtraMask(i+1))
+                return QObject::tr("Double Shot: %1").arg(QString::fromLatin1(extra_names[i]));
+        }
+#endif
+        return QObject::tr("[not set]");
+    }
     if (engine_str == "keyboard") {
         return GetKeyName(param.Get("code", 0));
     }
@@ -125,6 +150,11 @@ static QString AnalogToText(const Common::ParamPackage& param, const std::string
     }
 
     const auto engine_str = param.Get("engine", "");
+    if (engine_str == "double_shot") {
+        if (dir == "modifier") return QObject::tr("[unused]");
+        return param.Get("stick", 0) == 1 ? QObject::tr("Double Shot: right stick")
+                                           : QObject::tr("Double Shot: left stick");
+    }
     if (engine_str == "analog_from_button") {
         return ButtonToText(Common::ParamPackage{param.Get(dir, "")});
     }
@@ -608,7 +638,7 @@ void ConfigureInput::HandleClick(QPushButton* button,
                                  std::function<void(const Common::ParamPackage&)> new_input_setter,
                                  InputCommon::Polling::DeviceType type) {
     previous_key_code = QKeySequence(button->text())[0].toCombined();
-    button->setText(tr("[press key]"));
+    button->setText(tr("[press input]"));
     button->setFocus();
 
     input_setter = new_input_setter;

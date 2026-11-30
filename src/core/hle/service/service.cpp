@@ -3,6 +3,7 @@
 // Refer to the license.txt file included.
 
 #include <algorithm>
+#include <cstdlib>
 #include <fmt/format.h>
 #include "common/hacks/hack_list.h"
 #include "common/assert.h"
@@ -57,6 +58,11 @@
 #include "core/hle/service/soc/soc_u.h"
 #include "core/hle/service/ssl/ssl_c.h"
 #include "core/loader/loader.h"
+#ifdef DOUBLE_SHOT_PRIVATE
+#include "common/archives.h"
+#include "core/hle/service/home_catalog_service.h"
+SERIALIZE_EXPORT_IMPL(Service::HomeCatalogService)
+#endif
 
 namespace Service {
 
@@ -186,6 +192,17 @@ void ServiceFrameworkBase::HandleSyncRequest(Kernel::HLERequestContext& context)
 
     LOG_TRACE(Service, "{}",
               MakeFunctionString(info->name, GetServiceName(), context.CommandBuffer()));
+#ifdef DOUBLE_SHOT_PRIVATE
+    if (std::getenv("DOUBLE_SHOT_CATALOG_IPC_TRACE") && context.ClientThread()) {
+        const auto owner=context.ClientThread()->owner_process.lock();
+        if (owner && owner->codeset && HomeCatalog::IsHomeProgram(owner->codeset->program_id) &&
+            (service_name.starts_with("am:") || service_name=="fs:USER")) {
+            const auto* cb=context.CommandBuffer();
+            LOG_INFO(Service,"CATIPC {}::{} args={:#x} {:#x} {:#x} {:#x}",
+                service_name,info->name,cb[1],cb[2],cb[3],cb[4]);
+        }
+    }
+#endif
 
     // FS_SAVE_DIAG: trace every filesystem command and its reply. File and
     // Directory sessions register with an empty service name, so matching
@@ -264,6 +281,10 @@ static bool AttemptLLE(const ServiceModuleInfo& service_module, u64 loading_titl
 /// Initialize ServiceManager
 void Init(Core::System& core, u64 loading_titleid, std::vector<u64>& lle_modules, bool allow_lle) {
     SM::ServiceManager::InstallInterfaces(core);
+#ifdef DOUBLE_SHOT_PRIVATE
+    if (!HomeCatalog::Snapshot().root.empty())
+        std::make_shared<HomeCatalogService>()->InstallAsService(core.ServiceManager());
+#endif
     core.Kernel().SetAppMainThreadExtendedSleep(false);
     bool lle_module_present = false;
 

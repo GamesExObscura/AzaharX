@@ -5,6 +5,13 @@ add_executable(citra_meta
 )
 
 set_target_properties(citra_meta PROPERTIES OUTPUT_NAME "azaharx")
+if(ENABLE_DOUBLE_SHOT)
+    add_custom_command(TARGET citra_meta POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${PROJECT_SOURCE_DIR}/tools/home-catalog-app/prebuilt/home-catalogs.cxi"
+            "$<TARGET_FILE_DIR:citra_meta>/home-catalogs.cxi"
+        VERBATIM)
+endif()
 
 if (BSD STREQUAL "NetBSD")
     include(DisablePaxMprotect)

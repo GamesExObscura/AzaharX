@@ -445,6 +445,10 @@ private:
 
     // Secondary window actions
     QAction* action_secondary_fullscreen;
+#ifdef DOUBLE_SHOT_PRIVATE
+    QMenuBar* hover_menubar{};
+    void UpdateHoverMenu();
+#endif
     QAction* action_secondary_toggle_screen;
     QAction* action_secondary_swap_screen;
     QAction* action_secondary_rotate_screen;

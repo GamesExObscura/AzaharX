@@ -54,7 +54,15 @@ NfcDevice::~NfcDevice() = default;
 
 bool NfcDevice::LoadAmiibo(std::string filename) {
     FileUtil::IOFile amiibo_file(filename, "rb");
+    std::array<u8, sizeof(tag.file)> bytes{};
+    if (!amiibo_file.IsOpen() || amiibo_file.ReadBytes(bytes.data(), bytes.size()) != bytes.size()) {
+        return false;
+    }
+    return LoadAmiiboData(bytes, filename);
+}
 
+bool NfcDevice::LoadAmiiboData(std::span<const u8> bytes, const std::string& filename,
+                              RemoteWriter writer) {
     if (!is_initalized) {
         LOG_ERROR(Service_NFC, "Not initialized");
         return false;
@@ -66,20 +74,19 @@ bool NfcDevice::LoadAmiibo(std::string filename) {
         return false;
     }
 
-    if (!amiibo_file.IsOpen()) {
-        LOG_ERROR(Service_NFC, "Could not open amiibo file \"{}\"", filename);
+    constexpr auto tag_size = sizeof(tag.file);
+    if (bytes.size() < tag_size && !(filename.empty() && bytes.size() == tag_size - 8)) {
         return false;
     }
-
-    if (!amiibo_file.ReadBytes(&tag.file, sizeof(tag.file))) {
-        LOG_ERROR(Service_NFC, "Could not read amiibo data from file \"{}\"", filename);
-        tag.file = {};
-        return false;
-    }
+    tag.file = {};
+    std::memcpy(&tag.file, bytes.data(), std::min(bytes.size(), tag_size));
 
     // TODO: Filter by allowed_protocols here
     is_plain_amiibo = AmiiboCrypto::IsAmiiboValid(tag.file);
-    is_write_protected = false;
+    is_write_protected = filename.empty() && !writer;
+    if (writer) remote_bytes.assign(bytes.begin(), bytes.end());
+    else remote_bytes.clear();
+    remote_writer = std::move(writer);
 
     amiibo_filename = filename;
     device_state = DeviceState::TagFound;
@@ -117,6 +124,8 @@ void NfcDevice::UnloadAmiibo() {
     is_tag_in_range = false;
     amiibo_filename = "";
     CloseAmiibo();
+    remote_writer = {};
+    remote_bytes.clear();
 }
 
 void NfcDevice::CloseAmiibo() {
@@ -225,7 +234,12 @@ Result NfcDevice::StartDetection(TagProtocol allowed_protocol) {
     allowed_protocols = allowed_protocol;
 
     if (is_tag_in_range) {
-        LoadAmiibo(amiibo_filename);
+        if (remote_writer) {
+            const auto snapshot = remote_bytes;
+            LoadAmiiboData(snapshot, {}, remote_writer);
+        } else {
+            LoadAmiibo(amiibo_filename);
+        }
     }
 
     return ResultSuccess;
@@ -283,7 +297,7 @@ Result NfcDevice::Flush() {
 
     if (is_write_protected) {
         LOG_ERROR(Service_NFC, "No keys available skipping write request");
-        return ResultSuccess;
+        return remote_writer ? ResultOperationFailed : ResultSuccess;
     }
 
     if (!is_plain_amiibo) {
@@ -292,10 +306,20 @@ Result NfcDevice::Flush() {
             return ResultOperationFailed;
         }
 
-        if (amiibo_filename.empty()) {
+        if (amiibo_filename.empty() && !remote_writer) {
             LOG_ERROR(Service_NFC, "Tried to use UpdateStoredAmiiboData on a nonexistant file.");
             return ResultOperationFailed;
         }
+    }
+
+    if (remote_writer) {
+        auto updated = remote_bytes;
+        const auto& raw = is_plain_amiibo ? tag.raw : encrypted_tag.raw;
+        std::copy_n(raw.begin(), std::min(raw.size(), updated.size()), updated.begin());
+        if (!remote_writer(updated)) return ResultOperationFailed;
+        remote_bytes = std::move(updated);
+        is_data_moddified = false;
+        return ResultSuccess;
     }
 
     FileUtil::IOFile amiibo_file(amiibo_filename, "wb");

@@ -1,0 +1,88 @@
+BasicInfo:
+  Title: "HomeCatalogs"
+  CompanyCode: "00"
+  ProductCode: "CTR-P-DSHC"
+  ContentType: Application
+  Logo: Homebrew
+TitleInfo:
+  Category: Application
+  UniqueId: 0xD5348
+  Version: 0
+Option:
+  UseOnSD: true
+  EnableCompress: false
+  EnableCrypt: false
+  FreeProductCode: true
+AccessControlInfo:
+  CoreVersion: 2
+  DescVersion: 2
+  SystemMode: 64MB
+  SystemModeExt: Legacy
+  CpuSpeed: 268MHz
+  EnableL2Cache: false
+  IdealProcessor: 0
+  AffinityMask: 1
+  Priority: 16
+  MaxCpu: 0x9E
+  HandleTableSize: 0x200
+  MemoryType: Application
+  ReleaseKernelMajor: "02"
+  ReleaseKernelMinor: "33"
+  IORegisterMapping:
+    - 0x1FF50000-0x1FF57FFF
+  MemoryMapping:
+    - 0x1F000000-0x1F5FFFFF:r
+  SystemCallAccess:
+    ControlMemory: 1
+    QueryMemory: 2
+    ExitProcess: 3
+    CreateThread: 8
+    ExitThread: 9
+    SleepThread: 10
+    GetThreadPriority: 11
+    SetThreadPriority: 12
+    CreateMutex: 19
+    ReleaseMutex: 20
+    CreateSemaphore: 21
+    ReleaseSemaphore: 22
+    CreateEvent: 23
+    SignalEvent: 24
+    ClearEvent: 25
+    MapMemoryBlock: 31
+    CreateMemoryBlock: 30
+    UnmapMemoryBlock: 32
+    CreateAddressArbiter: 33
+    ArbitrateAddress: 34
+    CloseHandle: 35
+    WaitSynchronization1: 36
+    WaitSynchronizationN: 37
+    DuplicateHandle: 39
+    GetSystemTick: 40
+    GetSystemInfo: 42
+    GetProcessInfo: 43
+    GetThreadInfo: 44
+    ConnectToPort: 45
+    SendSyncRequest: 50
+    GetProcessId: 53
+    GetThreadId: 55
+    GetResourceLimit: 56
+    GetResourceLimitLimitValues: 57
+    GetResourceLimitCurrentValues: 58
+    Break: 60
+    OutputDebugString: 61
+  ServiceAccessControl:
+    - APT:U
+    - cfg:u
+    - fs:USER
+    - gsp::Gpu
+    - hid:USER
+    - ndm:u
+    - dsp::DSP
+    - csnd:SND
+    - ds:bank
+  ResourceLimitCategory: APPLICATION
+SystemControlInfo:
+  SaveDataSize: 0K
+  RemasterVersion: 0
+  StackSize: 0x40000
+  JumpId: 0x000400000D534800

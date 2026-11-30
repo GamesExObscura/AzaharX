@@ -76,6 +76,13 @@
 #include "citra_qt/hotkeys.h"
 #include "citra_qt/infrared/skylanderportal/skylander_dialog.h"
 #include "citra_qt/infrared/infinitybase/infinity_dialog.h"
+#ifdef DOUBLE_SHOT_PRIVATE
+#include "audio_core/double_shot_input.h"
+#include "common/double_shot_layout.h"
+#include "citra_qt/double_shot_host.h"
+#include "citra_qt/private_system_check.h"
+#include "citra_qt/home_catalog_manager.h"
+#endif
 #include "citra_qt/loading_screen.h"
 #include "citra_qt/movie/movie_play_dialog.h"
 #include "citra_qt/movie/movie_record_dialog.h"
@@ -113,6 +120,9 @@
 #include "core/file_sys/archive_source_sd_savedata.h"
 #include "core/frontend/applets/default_applets.h"
 #include "core/hle/service/am/am.h"
+#ifdef DOUBLE_SHOT_PRIVATE
+#include "citra_qt/grid_title_catalog.h"
+#endif
 #include "core/hle/service/fs/archive.h"
 #include "core/hle/service/nfc/nfc.h"
 #include "core/loader/loader.h"
@@ -124,6 +134,8 @@
 #include "ui_main.h"
 #include "video_core/gpu.h"
 #include "video_core/renderer_base.h"
+#ifdef DOUBLE_SHOT_PRIVATE
+#endif
 
 #ifdef __APPLE__
 #include "common/apple_authorization.h"
@@ -560,6 +572,11 @@ GMainWindow::GMainWindow(Core::System& system_)
     mouse_hide_timer.setInterval(default_mouse_timeout);
     connect(&mouse_hide_timer, &QTimer::timeout, this, &GMainWindow::HideMouseCursor);
     connect(ui->menubar, &QMenuBar::hovered, this, &GMainWindow::OnMouseActivity);
+#ifdef DOUBLE_SHOT_PRIVATE
+    auto* hover_timer = new QTimer(this);
+    connect(hover_timer, &QTimer::timeout, this, &GMainWindow::UpdateHoverMenu);
+    hover_timer->start(50);
+#endif
 
 #ifdef ENABLE_OPENGL
     gl_renderer = GetOpenGLRenderer();
@@ -571,7 +588,37 @@ GMainWindow::GMainWindow(Core::System& system_)
 
     if (!game_path.isEmpty()) {
         BootGame(game_path);
+#ifdef DOUBLE_SHOT_PRIVATE
+    } else if (UISettings::values.start_in_home_menu.GetValue()) {
+        for (const u32 region : {1u, 0u, 2u, 3u, 4u, 5u, 6u}) {
+            if (FileUtil::Exists(Core::GetHomeMenuNcchPath(region))) {
+                OnMenuBootHomeMenu(region);
+                break;
+            }
+        }
+#endif
     }
+#ifdef DOUBLE_SHOT_PRIVATE
+    bool exit_delay_valid = false;
+    const int exit_delay = qEnvironmentVariableIntValue("DOUBLE_SHOT_TEST_EXIT_MS", &exit_delay_valid);
+    if ((qEnvironmentVariableIsSet("DOUBLE_SHOT_LOOPBACK_CODE") ||
+         qEnvironmentVariableIntValue("DOUBLE_SHOT_AUTO_HOST")==1) && exit_delay_valid &&
+        exit_delay >= 1000 && exit_delay <= 120000) {
+        QTimer::singleShot(exit_delay, this, [this] {
+            UISettings::values.confirm_before_closing = false;
+            close();
+        });
+    }
+    if (qEnvironmentVariableIsSet("DOUBLE_SHOT_LOOPBACK_CODE") &&
+        qEnvironmentVariableIsSet("DOUBLE_SHOT_IDLE_RESTART_CHECK")) {
+        const auto restart=qEnvironmentVariable("DOUBLE_SHOT_IDLE_RESTART_CHECK");
+        QTimer::singleShot(24000,this,[this,restart] {
+            ShutdownGame();
+            LOG_INFO(Frontend,"Double Shot idle check: returned to game grid");
+            QTimer::singleShot(5000,this,[this,restart] { BootGame(restart); });
+        });
+    }
+#endif
 }
 
 GMainWindow::~GMainWindow() {
@@ -1153,10 +1200,11 @@ void GMainWindow::ConnectWidgetEvents() {
 }
 
 void GMainWindow::ConnectMenuEvents() {
-    auto* pokemon_transfers = ui->menu_Tools->addAction(tr("Set DS Cartridge…"));
+    auto* pokemon_transfers = ui->menu_Tools->addAction(tr("Set DS Cartridge..."));
     connect(pokemon_transfers, &QAction::triggered, this, [this] {
         if (emulation_running) {
-            QMessageBox::information(this, tr("Set DS Cartridge"), tr("Stop the current game before changing the DS cartridge."));
+            QMessageBox::information(this, tr("Set DS Cartridge"),
+                                    tr("Stop the current game before changing the DS cartridge."));
             return;
         }
         const auto profile = QString::fromStdString(FileUtil::GetUserPath(FileUtil::UserPath::UserDir));
@@ -1164,6 +1212,71 @@ void GMainWindow::ConnectMenuEvents() {
             statusBar()->showMessage(tr("DS cartridge set."), 5000);
         }
     });
+#ifdef DOUBLE_SHOT_PRIVATE
+    DoubleShot::InstallHost(*ui->menu_File, *ui->menu_Tools, *this, system,
+                           [this] { UpdateSecondaryWindowVisibility(); });
+    auto* start_home = ui->menu_File->addAction(tr("Start in HOME Menu"));
+    start_home->setCheckable(true);
+    start_home->setChecked(UISettings::values.start_in_home_menu.GetValue());
+    connect(start_home, &QAction::toggled, this, [this](bool enabled) {
+        UISettings::values.start_in_home_menu = enabled;
+        config->Save();
+    });
+    auto* catalogs=ui->menu_File->addMenu(tr("HOME catalogs"));
+    connect(catalogs,&QMenu::aboutToShow,this,[this,catalogs] {
+        catalogs->clear();
+        if (emulation_running) {
+            catalogs->addAction(tr("Use HOME Catalogs in native HOME, or stop emulation"))->setEnabled(false);
+            return;
+        }
+        try {
+            const auto titles=DoubleShot::Catalogs::Titles(UISettings::values.game_dirs);
+            auto options=DoubleShot::Catalogs::Synchronize(titles);
+            auto* group=new QActionGroup(catalogs);group->setExclusive(true);
+            for (u32 i=0;i<options.banks.size();++i) {
+                const auto count=std::ranges::count_if(options.banks[i],[&](u64 id){
+                    return std::ranges::find(titles,id,&Service::AM::GridTitle::id)!=titles.end();
+                });
+                auto* action=catalogs->addAction(tr("Catalog %1 (%2 games)").arg(i+1).arg(count));
+                action->setCheckable(true);action->setChecked(i==options.active);group->addAction(action);
+                connect(action,&QAction::triggered,this,[this,i]{
+                    if (emulation_running) return;
+                    try {DoubleShot::Catalogs::Select(i);}
+                    catch(const std::exception& error){QMessageBox::warning(this,tr("HOME catalogs"),QString::fromUtf8(error.what()));}
+                });
+            }
+            catalogs->addSeparator();
+            auto* unwrap=catalogs->addAction(tr("Automatically unwrap games"));
+            unwrap->setCheckable(true);unwrap->setChecked(options.unwrap);
+            connect(unwrap,&QAction::toggled,this,[this](bool enabled){
+                if (emulation_running) return;
+                try {auto options=DoubleShot::Catalogs::Load();options.unwrap=enabled;DoubleShot::Catalogs::Save(options);}
+                catch(const std::exception& error){QMessageBox::warning(this,tr("HOME catalogs"),QString::fromUtf8(error.what()));}
+            });
+        } catch(const std::exception& error) {
+            catalogs->addAction(QString::fromUtf8(error.what()))->setEnabled(false);
+        }
+    });
+    auto* catalog_requests=new QTimer(this);
+    connect(catalog_requests,&QTimer::timeout,this,[this]{
+        const int requested=HomeCatalog::Requested.exchange(-1);
+        if (requested<0 || !emulation_running) return;
+        ShutdownGame();
+        if (emulation_running) {HomeCatalog::Requested=requested;return;}
+        try {
+            DoubleShot::Catalogs::Select(static_cast<u32>(requested));
+            for (u32 region:{1u,0u,2u,3u,4u,5u,6u}) {
+                if (FileUtil::Exists(Core::GetHomeMenuNcchPath(region))) {
+                    LOG_INFO(Frontend,"HOME catalogs: reopening native HOME in catalog {}",requested+1);
+                    OnMenuBootHomeMenu(region);return;
+                }
+            }
+        } catch(const std::exception& error) {
+            QMessageBox::warning(this,tr("HOME catalogs"),QString::fromUtf8(error.what()));
+        }
+    });
+    catalog_requests->start(100);
+#endif
     auto* link_menu = ui->menu_Tools->addMenu(tr("Wii U/3DS Link"));
     auto* enable_link = link_menu->addAction(tr("Enable Wii U/3DS link (experimental)"));
     enable_link->setCheckable(true);
@@ -1483,6 +1596,13 @@ bool GMainWindow::LoadROM(const QString& filename) {
 
     const auto scope = render_window->Acquire();
 
+#ifdef DOUBLE_SHOT_PRIVATE
+    if (DoubleShot::NativeHomeAvailable && DoubleShot::CloseSoftwareToGrid &&
+        Loader::IdentifyFile(filename.toStdString()) == Loader::FileType::CCI) {
+        // A grid-launched cartridge must remain the same cartridge when HOME opens.
+        system.InsertCartridge(filename.toStdString());
+    } else
+#endif
     if (!UISettings::values.inserted_cartridge.GetValue().empty()) {
         system.InsertCartridge(UISettings::values.inserted_cartridge.GetValue());
     }
@@ -1623,6 +1743,30 @@ void GMainWindow::BootGame(const QString& filename) {
         loader ? loader->ReadProgramId(title_id) : Loader::ResultStatus::Error;
 
     if (Loader::ResultStatus::Success == res) {
+#ifdef DOUBLE_SHOT_PRIVATE
+        bool home_boot = false;
+        bool home_files = false;
+        for (u32 region = 0; region < Core::NUM_SYSTEM_TITLE_REGIONS; ++region) {
+            home_boot |= title_id == Core::GetHomeMenuTitleId(region);
+            home_files |= FileUtil::Exists(Core::GetHomeMenuNcchPath(region));
+        }
+        DoubleShot::NativeHomeAvailable = !is_artic && home_files &&
+                                         Core::AreSystemTitlesInstalled().first;
+        DoubleShot::CloseSoftwareToGrid = !home_boot;
+        if (DoubleShot::NativeHomeAvailable) {
+            try {DoubleShot::Catalogs::Prepare(UISettings::values.game_dirs);}
+            catch(const std::exception& error) {
+                HomeCatalog::Clear();Service::AM::SetGridTitles({});
+                QMessageBox::warning(this,tr("HOME catalogs"),QString::fromUtf8(error.what()));
+                return;
+            }
+        } else {
+            HomeCatalog::Clear();
+            Service::AM::SetGridTitles({});
+        }
+        LOG_INFO(Frontend, "Native HOME session: available={}, close destination={}",
+                 DoubleShot::NativeHomeAvailable.load(), home_boot ? "HOME Menu" : "game grid");
+#endif
         // Load per game settings
         const std::string name{is_artic ? "" : FileUtil::GetFilename(filename.toStdString())};
         const std::string config_file_name =
@@ -1689,6 +1833,26 @@ void GMainWindow::BootGame(const QString& filename) {
     emu_thread = std::make_unique<EmuThread>(system, *render_window);
     emit EmulationStarting(emu_thread.get());
     emu_thread->start();
+#ifdef DOUBLE_SHOT_PRIVATE
+    if (qEnvironmentVariableIsSet("DOUBLE_SHOT_LOOPBACK_CODE")) {
+        const auto request = qEnvironmentVariable("DOUBLE_SHOT_TEST_SCREEN",
+                                                  qEnvironmentVariable("DOUBLE_SHOT_SMASH_SCREEN"));
+        if (!request.isEmpty()) {
+            auto* capture = new QTimer(emu_thread.get());
+            capture->setInterval(250);
+            connect(capture, &QTimer::timeout, this, [this, request, last = QString{}]() mutable {
+                QFile file(request);
+                if (!system.IsPoweredOn() || !file.open(QIODevice::ReadOnly)) return;
+                const auto path = QString::fromUtf8(file.read(4096)).trimmed();
+                if (!path.isEmpty() && path != last && !system.GPU().Renderer().IsScreenshotPending()) {
+                    last = path;
+                    render_window->CaptureScreenshot(1, path);
+                }
+            });
+            capture->start();
+        }
+    }
+#endif
 
     connect(render_window, &GRenderWindow::Closed, this, &GMainWindow::OnStopGame);
     connect(render_window, &GRenderWindow::MouseActivity, this, &GMainWindow::OnMouseActivity);
@@ -1730,6 +1894,9 @@ void GMainWindow::BootGame(const QString& filename) {
     loading_screen->show();
 
     emulation_running = true;
+#ifdef DOUBLE_SHOT_PRIVATE
+    DoubleShot::SetMediaActive(true);
+#endif
     if (ui->action_Fullscreen->isChecked()) {
         ShowFullscreen();
     }
@@ -1754,6 +1921,9 @@ void GMainWindow::ShutdownGame() {
     }
 
     AllowOSSleep();
+#ifdef DOUBLE_SHOT_PRIVATE
+    DoubleShot::SetMediaActive(false);
+#endif
 
 #ifdef ENABLE_DISCORD_RPC
     discord_rpc->Pause();
@@ -2894,7 +3064,11 @@ void GMainWindow::UpdateSecondaryWindowVisibility() {
     if (!emulation_running) {
         return;
     }
-    if (Settings::values.layout_option.GetValue() == Settings::LayoutOption::SeparateWindows) {
+    if (Settings::values.layout_option.GetValue() == Settings::LayoutOption::SeparateWindows
+#ifdef DOUBLE_SHOT_PRIVATE
+        && DoubleShot::ShowPcSecondaryWindow()
+#endif
+    ) {
         secondary_window->RestoreGeometry();
         secondary_window->show();
     } else {
@@ -3073,14 +3247,14 @@ void GMainWindow::OnLoadState() {
 void GMainWindow::OnConfigure() {
     game_list->SetDirectoryWatcherEnabled(false);
     Settings::SetConfiguringGlobal(true);
+    const int old_input_profile_index = Settings::values.current_input_profile_index;
+    const auto old_input_profiles = Settings::values.input_profiles;
+    const auto old_touch_from_button_maps = Settings::values.touch_from_button_maps;
     ConfigureDialog configureDialog(this, hotkey_registry, system, gl_renderer, physical_devices,
                                     !multiplayer_state->IsHostingPublicRoom());
     connect(&configureDialog, &ConfigureDialog::LanguageChanged, this,
             &GMainWindow::OnLanguageChanged);
     auto old_theme = UISettings::values.theme;
-    const int old_input_profile_index = Settings::values.current_input_profile_index;
-    const auto old_input_profiles = Settings::values.input_profiles;
-    const auto old_touch_from_button_maps = Settings::values.touch_from_button_maps;
 #ifdef ENABLE_DISCORD_RPC
     const bool old_discord_presence = UISettings::values.enable_discord_presence.GetValue();
 #endif
@@ -3944,6 +4118,36 @@ void GMainWindow::OnMouseActivity() {
     ShowMouseCursor();
 }
 
+#ifdef DOUBLE_SHOT_PRIVATE
+void GMainWindow::UpdateHoverMenu() {
+    QWidget* target = ui->action_Single_Window_Mode->isChecked()
+                          ? static_cast<QWidget*>(this) : static_cast<QWidget*>(render_window);
+    if (!target->isFullScreen() || !emulation_running) {
+        if (hover_menubar) hover_menubar->hide();
+        return;
+    }
+    if (!hover_menubar) {
+        hover_menubar = new QMenuBar(target);
+        connect(hover_menubar, &QObject::destroyed, this, [this] { hover_menubar = nullptr; });
+        connect(hover_menubar, &QMenuBar::hovered, this, &GMainWindow::OnMouseActivity);
+        hover_menubar->addActions(ui->menubar->actions());
+    } else if (hover_menubar->parentWidget() != target) {
+        hover_menubar->setParent(target);
+    }
+    hover_menubar->setGeometry(0, 0, target->width(), hover_menubar->sizeHint().height());
+    const auto point = target->mapFromGlobal(QCursor::pos());
+    const bool over_bar = point.x() >= 0 && point.x() < target->width() &&
+                          point.y() >= 0 && point.y() < hover_menubar->height() + 4;
+    if ((target->isActiveWindow() && over_bar) || QApplication::activePopupWidget()) {
+        ShowMouseCursor();
+        hover_menubar->show();
+        hover_menubar->raise();
+    } else {
+        hover_menubar->hide();
+    }
+}
+#endif
+
 void GMainWindow::mouseMoveEvent([[maybe_unused]] QMouseEvent* event) {
     OnMouseActivity();
 }
@@ -4600,6 +4804,23 @@ int LaunchQtFrontend(int argc, char* argv[]) {
 #endif
 
     QApplication app(argc, argv);
+#ifdef DOUBLE_SHOT_PRIVATE
+    if (qEnvironmentVariableIsSet("DOUBLE_SHOT_SYSTEM_FILES_CHECK"))
+        return VerifyPrivateSystemFiles(qEnvironmentVariable("DOUBLE_SHOT_SYSTEM_USER"),
+                                        qEnvironmentVariable("DOUBLE_SHOT_SYSTEM_FILES_CHECK"));
+    if (qEnvironmentVariableIsSet("DOUBLE_SHOT_DISPLAY_CHECK"))
+        return DoubleShot::VerifyDisplayHandoff() ? 0 : 1;
+    if (qEnvironmentVariableIsSet("DOUBLE_SHOT_CAMERA_CHECK"))
+        return DoubleShot::VerifyCameraRouting() ? 0 : 1;
+    if (qEnvironmentVariableIsSet("DOUBLE_SHOT_CATALOG_CHECK"))
+        return DoubleShot::Catalogs::Verify() ? 0 : 1;
+    if (qEnvironmentVariableIsSet("DOUBLE_SHOT_INPUT_CHECK"))
+        return DoubleShot::VerifyInputMapping() ? 0 : 1;
+    if (qEnvironmentVariableIsSet("DOUBLE_SHOT_MIC_CHECK"))
+        return AudioCore::VerifyDoubleShotMicrophone() ? 0 : 1;
+    if (qEnvironmentVariableIsSet("DOUBLE_SHOT_SKYLANDERS_CHECK"))
+        return DoubleShot::VerifySkylanderSlots()?0:1;
+#endif
 
     // Required when using .qrc resources from within a static library.
     // See https://doc.qt.io/qt-5/resources.html#using-resources-in-a-library

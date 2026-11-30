@@ -44,6 +44,11 @@ add_library(audio_core STATIC EXCLUDE_FROM_ALL
 
 create_target_directory_groups(audio_core)
 
+if(DOUBLE_SHOT_SOURCE AND WIN32)
+    target_sources(audio_core PRIVATE double_shot_input.cpp double_shot_input.h)
+    target_include_directories(audio_core PRIVATE "${DOUBLE_SHOT_SOURCE}")
+endif()
+
 target_link_libraries(audio_core PUBLIC citra_common citra_core)
 target_link_libraries(audio_core PRIVATE faad2 SoundTouch teakra)
 

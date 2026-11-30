@@ -6,6 +6,9 @@
 
 #include <memory>
 #include <string>
+#ifdef DOUBLE_SHOT_PRIVATE
+#include <functional>
+#endif
 #include "core/frontend/camera/interface.h"
 
 namespace Camera {
@@ -47,6 +50,11 @@ public:
  * @param factory Camera factory to register.
  */
 void RegisterFactory(const std::string& name, std::unique_ptr<CameraFactory> factory);
+#ifdef DOUBLE_SHOT_PRIVATE
+using LazyCamera = std::function<std::unique_ptr<CameraInterface>()>;
+using CameraWrapper = std::function<std::unique_ptr<CameraInterface>(LazyCamera,Service::CAM::Flip)>;
+void RegisterWrapper(CameraWrapper wrapper);
+#endif
 
 /**
  * Creates a camera from the factory.

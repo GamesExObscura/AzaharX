@@ -24,6 +24,9 @@ enum class InputType : u32 {
     Static = 2,
     Cubeb = 3,
     OpenAL = 4,
+#ifdef DOUBLE_SHOT_PRIVATE
+    DoubleShot = 6,
+#endif
 #ifdef HAVE_LIBRETRO
     LibRetro = 5,
 #endif

@@ -692,6 +692,10 @@ bool Module::Interface::IsTagActive() {
 bool Module::Interface::LoadAmiibo(const std::string& fullpath) {
     return nfc->device->LoadAmiibo(fullpath);
 }
+bool Module::Interface::LoadAmiiboData(std::span<const u8> bytes,
+                                     std::function<bool(std::span<const u8>)> writer) {
+    return nfc->device->LoadAmiiboData(bytes, {}, std::move(writer));
+}
 
 void Module::Interface::RemoveAmiibo() {
     nfc->device->UnloadAmiibo();

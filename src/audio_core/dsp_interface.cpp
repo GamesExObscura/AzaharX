@@ -8,6 +8,9 @@
 #include "audio_core/sink_details.h"
 #include "common/assert.h"
 #include "common/settings.h"
+#ifdef DOUBLE_SHOT_PRIVATE
+#include "common/double_shot.h"
+#endif
 #include "core/core.h"
 #include "core/dumping/backend.h"
 
@@ -37,6 +40,9 @@ void DspInterface::EnableStretching(bool enable) {
 }
 
 void DspInterface::OutputFrame(StereoFrame16 frame) {
+#ifdef DOUBLE_SHOT_PRIVATE
+    DoubleShot::PutAudio(frame);
+#endif
     if (!sink) {
         return;
     }
@@ -54,6 +60,9 @@ void DspInterface::OutputFrame(StereoFrame16 frame) {
 }
 
 void DspInterface::OutputSample(std::array<s16, 2> sample) {
+#ifdef DOUBLE_SHOT_PRIVATE
+    DoubleShot::PutAudio(std::span(&sample,1));
+#endif
     if (!sink) {
         return;
     }

@@ -1,0 +1,116 @@
+{
+  "repository": "BetaZay/Barista",
+  "revision": "47ed20865bd3c0f65794c26087235c3794b354fc",
+  "members": [
+    {
+      "path": "LICENSE",
+      "git_blob": "d159169d1050894d3ea3b98e1c965c4058208fe1",
+      "sha256": "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643"
+    },
+    {
+      "path": "core/drh/encoder/encoder.h",
+      "git_blob": "74965751f4a0a8a6a7a2e622e140b0265f720669",
+      "sha256": "b28cdf074ee54d905520a2e5d6888d43d56e54f602a02ce57bd57dd3172ed39a"
+    },
+    {
+      "path": "core/drh/encoder/x264/MINIH264_LICENSE",
+      "git_blob": "2c4afabdb632b5d68e60c9fe9fe0b0819676a729",
+      "sha256": "6a1ee543e5282cd9061881edf462e6fdab181f328da71fc2c9a6950a80e94d01"
+    },
+    {
+      "path": "core/drh/encoder/x264/MINIH264_UPSTREAM.md",
+      "git_blob": "454f9d84228ca4f42d0e126885583cf03f6a94f7",
+      "sha256": "4ee4a17d96ae6d31c7b7c1cd96fe40b065a36bbdc68366af6daea31e12dec75f"
+    },
+    {
+      "path": "core/drh/encoder/x264/VALIDATION.md",
+      "git_blob": "ee8069497b436d538ef3f237a3314ace1146bef2",
+      "sha256": "833dbbf508e0d51ce108c080415c28449dea24176b1479ff461117d0aa208ff5"
+    },
+    {
+      "path": "core/drh/encoder/x264/bit_writer.cpp",
+      "git_blob": "a6b8792ce8d244745a12fd8468c57b2009223ed5",
+      "sha256": "b8ee7c1f0e37e1a084adaff29b2a96354b08b865e15046840bc6ce1b85aad4bc"
+    },
+    {
+      "path": "core/drh/encoder/x264/bit_writer.h",
+      "git_blob": "e2997b7e4e04937a214128a6515f0d2a764439ec",
+      "sha256": "5b5e427b798b08821b6cb8fa6994307ebcb582a1c5e40db7c1daa7607a25f3f4"
+    },
+    {
+      "path": "core/drh/encoder/x264/cabac.cpp",
+      "git_blob": "47299aa686d72b61f4be4a6ffd1353509b51d047",
+      "sha256": "d87306665bc4377fe5941cd765206e777e75fdc69dce4b18ef343029e74a621b"
+    },
+    {
+      "path": "core/drh/encoder/x264/cabac.h",
+      "git_blob": "b7ab616d067fa6505155bf8088ee1d13fdd1f37b",
+      "sha256": "7df4364d59088d8ef22eec4f9ec0d5a4a4048a43dd003ccced50de65fd77e262"
+    },
+    {
+      "path": "core/drh/encoder/x264/contexts.cpp",
+      "git_blob": "5bc06c286cb2d638c5744b8ffff128c9c9502ac8",
+      "sha256": "bc16e4523a683ea3b835571294eb1418ffc8758faba45175f1128bdb3742bc59"
+    },
+    {
+      "path": "core/drh/encoder/x264/contexts.h",
+      "git_blob": "e0c68443f0f5ed6c924eb8f632c38c27f156148f",
+      "sha256": "bea2fa2279cc08d02c9edbf43500da7536b4b0be210413faaff9a65c8d419c0f"
+    },
+    {
+      "path": "core/drh/encoder/x264/encoder.cpp",
+      "git_blob": "69d64d99b952a0578a605e7aeb9b794c02e16e07",
+      "sha256": "3005a70be76859b3a390fac304f4da7ff8edc4e77e54503e8d218633e3997f68"
+    },
+    {
+      "path": "core/drh/encoder/x264/encoder.h",
+      "git_blob": "06e88772104e3a6e8f949a286e228a2b6daacd78",
+      "sha256": "01494c7a174159cd1bdefd34b5e572307737f02096f1e707e25dc038a17d7cee"
+    },
+    {
+      "path": "core/drh/encoder/x264/macroblock.h",
+      "git_blob": "770284a71ab1228c695f934ac618ef15077795cc",
+      "sha256": "46edf0f72c82622b08d05205e46b87e4f6d8ff56f22d1e3d5430745530574fb6"
+    },
+    {
+      "path": "core/drh/encoder/x264/minih264e.cpp",
+      "git_blob": "b75c7b7d3168397b8e48c76f082c4549a3d0a6d2",
+      "sha256": "f63add7711371d02e4e335b649c025ac99dd5508e82dc71821052033a1aa806c"
+    },
+    {
+      "path": "core/drh/encoder/x264/minih264e.h",
+      "git_blob": "ca1236290f17e4d49b973cfb1aa9491af0d6a47e",
+      "sha256": "1eac4c3fae59c6c49bfda8dbbe06dbdc2b372a5fa71104fab1d4e53807bb3244"
+    },
+    {
+      "path": "core/drh/encoder/x264/native_encoder.h",
+      "git_blob": "6c5a6e1867f107471f4238cf19ecd70ffe55c788",
+      "sha256": "5dfd7f84ebe236d02ffb85e84a784a929f709225d5e69528c2bd2602d4749865"
+    },
+    {
+      "path": "core/drh/encoder/x264/reconstruction.h",
+      "git_blob": "be458abcd6828cb688502ab0c3f72fc7891da538",
+      "sha256": "bd9b715b60c39d836c0765271a7fd1a8f3cc20c3db059a2d87541ac1446abee3"
+    },
+    {
+      "path": "core/drh/encoder/x264/residual.h",
+      "git_blob": "2645b02a75175d54b15f9f00462e4ec45a355d4e",
+      "sha256": "c8526f84a088deb05da6b4cedfbae4a7a9ff3738a07ed6ece34a63099a744040"
+    },
+    {
+      "path": "core/drh/encoder/x264/slice.h",
+      "git_blob": "7dbeff7f6526efef3b9fd92eca5fd35c855d0900",
+      "sha256": "1921448ad75e9de7cad202790f0ea58ba9633e4fe31b10fb60bb8fb43b890b13"
+    },
+    {
+      "path": "core/tests/native_encoder_recon_probe.cpp",
+      "git_blob": "7ec3b3470bdfc2fb82cb179d61ce3452e5c369d5",
+      "sha256": "e58f55933baa8b079abcecf7404d6c02c7a3a626b628c15b0b91a3cd124d368b"
+    },
+    {
+      "path": "scripts/test-encoder-reconstruction.py",
+      "git_blob": "7ec30199b84c186209e8157fcc63d55a0048486a",
+      "sha256": "9f13728dbe15b1fdc924fc1d4044dad81b9914b19092b61034897a7f80855552"
+    }
+  ]
+}

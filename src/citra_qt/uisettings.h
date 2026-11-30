@@ -97,6 +97,9 @@ struct Values {
 #endif
 
     Settings::Setting<std::string> inserted_cartridge{"", "inserted_cartridge"};
+#ifdef DOUBLE_SHOT_PRIVATE
+    Settings::Setting<bool> start_in_home_menu{false, "start_in_home_menu"};
+#endif
 
 #ifdef ENABLE_DISCORD_RPC
     // Discord RPC

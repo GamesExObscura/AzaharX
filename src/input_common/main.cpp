@@ -17,6 +17,9 @@
 #include "input_common/sdl/sdl_impl.h"
 #include "input_common/touch_from_button.h"
 #include "input_common/udp/udp.h"
+#ifdef DOUBLE_SHOT_PRIVATE
+#include "input_common/double_shot_input.h"
+#endif
 
 namespace InputCommon {
 
@@ -31,6 +34,9 @@ static std::unique_ptr<CemuhookUDP::State> udp;
 static std::unique_ptr<SDL::State> sdl;
 
 void Init() {
+#ifdef DOUBLE_SHOT_PRIVATE
+    DoubleShot::RegisterInput();
+#endif
 #ifdef ENABLE_GCADAPTER
     gcadapter = std::make_shared<GCAdapter::Adapter>();
     gcbuttons = std::make_shared<GCButtonFactory>(gcadapter);
@@ -53,6 +59,9 @@ void Init() {
 }
 
 void Shutdown() {
+#ifdef DOUBLE_SHOT_PRIVATE
+    DoubleShot::UnregisterInput();
+#endif
 #ifdef ENABLE_GCADAPTER
     Input::UnregisterFactory<Input::ButtonDevice>("gcpad");
     Input::UnregisterFactory<Input::AnalogDevice>("gcpad");
@@ -103,6 +112,12 @@ std::string GenerateAnalogParamFromKeys(int key_up, int key_down, int key_left, 
 Common::ParamPackage GetControllerButtonBinds(const Common::ParamPackage& params, int button) {
     const auto native_button{static_cast<Settings::NativeButton::Values>(button)};
     const auto engine{params.Get("engine", "")};
+#ifdef DOUBLE_SHOT_PRIVATE
+    if (engine == "double_shot" && button >= 0 && button < Settings::NativeButton::NumButtons &&
+        DoubleShot::Binding[button]) {
+        return {{"engine", "double_shot"}, {"mask", std::to_string(DoubleShot::Binding[button])}};
+    }
+#endif
     if (engine == "sdl") {
         return dynamic_cast<SDL::SDLState*>(sdl.get())->GetSDLControllerButtonBindByGUID(
             params.Get("guid", "0"), params.Get("port", 0), native_button);
@@ -118,6 +133,11 @@ Common::ParamPackage GetControllerButtonBinds(const Common::ParamPackage& params
 Common::ParamPackage GetControllerAnalogBinds(const Common::ParamPackage& params, int analog) {
     const auto native_analog{static_cast<Settings::NativeAnalog::Values>(analog)};
     const auto engine{params.Get("engine", "")};
+#ifdef DOUBLE_SHOT_PRIVATE
+    if (engine == "double_shot" && analog >= 0 && analog < Settings::NativeAnalog::NumAnalogs) {
+        return {{"engine", "double_shot"}, {"stick", std::to_string(analog)}};
+    }
+#endif
     if (engine == "sdl") {
         return dynamic_cast<SDL::SDLState*>(sdl.get())->GetSDLControllerAnalogBindByGUID(
             params.Get("guid", "0"), params.Get("port", 0), native_analog);
@@ -144,6 +164,11 @@ std::vector<std::unique_ptr<DevicePoller>> GetPollers(DeviceType type) {
 
 #ifdef HAVE_SDL2
     pollers = sdl->GetPollers(type);
+#endif
+#ifdef DOUBLE_SHOT_PRIVATE
+    if (type == DeviceType::Button || type == DeviceType::Analog) {
+        pollers.insert(pollers.begin(), std::make_unique<DoubleShot::Poller>(type));
+    }
 #endif
 #ifdef ENABLE_GCADAPTER
     switch (type) {

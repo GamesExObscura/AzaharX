@@ -10,6 +10,10 @@
 namespace Camera {
 
 static std::unordered_map<std::string, std::unique_ptr<CameraFactory>> factories;
+#ifdef DOUBLE_SHOT_PRIVATE
+static CameraWrapper camera_wrapper;
+void RegisterWrapper(CameraWrapper wrapper) {camera_wrapper=std::move(wrapper);}
+#endif
 
 CameraFactory::~CameraFactory() = default;
 
@@ -19,6 +23,7 @@ void RegisterFactory(const std::string& name, std::unique_ptr<CameraFactory> fac
 
 std::unique_ptr<CameraInterface> CreateCamera(const std::string& name, const std::string& config,
                                               const Service::CAM::Flip& flip) {
+    const auto create=[name,config,flip]() -> std::unique_ptr<CameraInterface> {
     auto pair = factories.find(name);
     if (pair != factories.end()) {
         return pair->second->Create(config, flip);
@@ -28,6 +33,11 @@ std::unique_ptr<CameraInterface> CreateCamera(const std::string& name, const std
         LOG_ERROR(Service_CAM, "Unknown camera {}", name);
     }
     return std::make_unique<BlankCamera>();
+    };
+#ifdef DOUBLE_SHOT_PRIVATE
+    if(camera_wrapper && name!="double_shot") return camera_wrapper(create,flip);
+#endif
+    return create();
 }
 
 std::unique_ptr<CameraInterface> CreateCameraPreview(const std::string& name,

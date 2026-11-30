@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <mutex>
 #include "common/common_types.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "video_core/rasterizer_interface.h"
@@ -26,6 +27,7 @@ enum class ScreenId : u32 {
 
 struct RendererSettings {
     // Screenshot
+    std::mutex screenshot_request_mutex;
     std::atomic_bool screenshot_requested{false};
     void* screenshot_bits{};
     std::function<void(bool)> screenshot_complete_callback;

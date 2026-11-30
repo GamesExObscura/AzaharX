@@ -694,6 +694,9 @@ void QtConfig::ReadPathValues() {
         UISettings::values.language = ReadSetting(Settings::QKeys::language, QString{}).toString();
 
         ReadBasicSetting(UISettings::values.inserted_cartridge);
+#ifdef DOUBLE_SHOT_PRIVATE
+        ReadBasicSetting(UISettings::values.start_in_home_menu);
+#endif
         if (!FileUtil::Exists(UISettings::values.inserted_cartridge.GetValue())) {
             UISettings::values.inserted_cartridge.SetValue("");
         }
@@ -1249,6 +1252,9 @@ void QtConfig::SavePathValues() {
         WriteSetting(Settings::QKeys::recentFiles, UISettings::values.recent_files);
         WriteSetting(Settings::QKeys::language, UISettings::values.language, QString{});
         WriteBasicSetting(UISettings::values.inserted_cartridge);
+#ifdef DOUBLE_SHOT_PRIVATE
+        WriteBasicSetting(UISettings::values.start_in_home_menu);
+#endif
     }
 
     qt_config->endGroup();

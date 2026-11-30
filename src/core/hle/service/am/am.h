@@ -10,6 +10,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 #include <boost/serialization/array.hpp>
@@ -47,6 +48,18 @@ class RequestParser;
 }
 
 namespace Service::AM {
+
+#ifdef DOUBLE_SHOT_PRIVATE
+struct GridTitle {
+    u64 id;
+    u64 size;
+    u16 version;
+    std::string path;
+};
+void SetGridTitles(std::vector<GridTitle> titles);
+std::vector<GridTitle> GetGridTitles();
+std::optional<GridTitle> FindGridTitle(u64 id);
+#endif
 
 namespace ErrCodes {
 enum {

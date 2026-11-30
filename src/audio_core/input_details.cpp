@@ -9,6 +9,9 @@
 #include "audio_core/input_details.h"
 #include "audio_core/null_input.h"
 #include "audio_core/static_input.h"
+#ifdef DOUBLE_SHOT_PRIVATE
+#include "audio_core/double_shot_input.h"
+#endif
 #ifdef HAVE_CUBEB
 #include "audio_core/cubeb_input.h"
 #endif
@@ -60,6 +63,16 @@ constexpr std::array input_details = {
                      return std::make_unique<OpenALInput>(std::string(device_id));
                  },
                  &ListOpenALInputDevices},
+#endif
+#ifdef DOUBLE_SHOT_PRIVATE
+    InputDetails{InputType::DoubleShot, "Double Shot", true,
+                 [](Core::System& system, std::string_view) -> std::unique_ptr<Input> {
+                     if (!system.HasMicPermission()) {
+                         return std::make_unique<NullInput>();
+                     }
+                     return std::make_unique<DoubleShotInput>();
+                 },
+                 [] { return std::vector<std::string>{"Double Shot"}; }},
 #endif
     InputDetails{InputType::Static, "Static Noise", false,
                  [](Core::System& system, std::string_view device_id) -> std::unique_ptr<Input> {

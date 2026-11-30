@@ -5,6 +5,10 @@
 #include "common/archives.h"
 #include "common/file_util.h"
 #include "common/settings.h"
+#ifdef DOUBLE_SHOT_PRIVATE
+#include <cstdlib>
+#include "common/double_shot.h"
+#endif
 #include "core/core.h"
 #include "core/frontend/input.h"
 #include "core/hle/applets/applet.h"
@@ -18,11 +22,24 @@
 #include "core/hle/service/apt/ns.h"
 #include "core/hle/service/cfg/cfg.h"
 #include "core/hle/service/gsp/gsp_gpu.h"
+#ifdef DOUBLE_SHOT_PRIVATE
+#include "core/loader/loader.h"
+#endif
 #include "video_core/utils.h"
 
 SERVICE_CONSTRUCT_IMPL(Service::APT::AppletManager)
 
 namespace Service::APT {
+
+#ifdef DOUBLE_SHOT_PRIVATE
+static void RecordHomeTestTransition(const char* transition) {
+    const auto path = std::getenv("DOUBLE_SHOT_HOME_TEST_STATE");
+    if (path && std::getenv("DOUBLE_SHOT_LOOPBACK_CODE")) {
+        FileUtil::IOFile file(path, "a");
+        file.WriteString(transition);
+    }
+}
+#endif
 
 /// The interval at which the home button update callback will be called, 16.6ms
 static constexpr u64 button_update_interval_us = 16666;
@@ -409,6 +426,12 @@ ResultVal<AppletManager::InitializeResult> AppletManager::Initialize(AppletId ap
     slot_data->title_id = system.Kernel().GetCurrentProcess()->codeset->program_id;
     if (app_id == AppletId::Application) {
         slot_data->media_type = next_app_mediatype;
+#ifdef DOUBLE_SHOT_PRIVATE
+        if (next_app_mediatype == static_cast<FS::MediaType>(UINT32_MAX) &&
+            system.GetAppLoader().GetFileType() == Loader::FileType::CCI) {
+            slot_data->media_type = FS::MediaType::GameCard;
+        }
+#endif
         next_app_mediatype = static_cast<FS::MediaType>(UINT32_MAX);
     }
     slot_data->attributes.raw = attributes.raw;
@@ -992,6 +1015,10 @@ Result AppletManager::JumpToHomeMenu(std::shared_ptr<Kernel::Object> object,
             switch (slot_data->attributes.applet_pos) {
             case AppletPos::Application:
                 active_slot = AppletSlot::HomeMenu;
+#ifdef DOUBLE_SHOT_PRIVATE
+                LOG_INFO(Service_APT, "Native HOME: application suspended, menu foreground");
+                RecordHomeTestTransition("Native HOME: application suspended, menu foreground\n");
+#endif
 
                 param.destination_id = AppletId::HomeMenu;
                 param.sender_id = AppletId::Application;
@@ -1047,6 +1074,10 @@ Result AppletManager::PrepareToLeaveHomeMenu() {
 Result AppletManager::LeaveHomeMenu(std::shared_ptr<Kernel::Object> object,
                                     const std::vector<u8>& buffer) {
     active_slot = AppletSlot::Application;
+#ifdef DOUBLE_SHOT_PRIVATE
+    LOG_INFO(Service_APT, "Native HOME: resuming application");
+    RecordHomeTestTransition("Native HOME: resuming application\n");
+#endif
 
     SendParameter({
         .sender_id = AppletId::HomeMenu,
@@ -1158,6 +1189,13 @@ Result AppletManager::CloseApplication(std::shared_ptr<Kernel::Object> object,
 
     GetAppletSlot(AppletSlot::Application)->Reset();
 
+#ifdef DOUBLE_SHOT_PRIVATE
+    if (DoubleShot::CloseSoftwareToGrid && application_close_target == AppletSlot::HomeMenu) {
+        LOG_INFO(Service_APT, "Native HOME: Close Software returning grid-origin session to grid");
+        system.RequestShutdown();
+        return ResultSuccess;
+    }
+#endif
     if (application_close_target != AppletSlot::Error) {
         // If exiting to the home menu and it is not loaded, exit to game list.
         if (application_close_target == AppletSlot::HomeMenu &&
@@ -1492,6 +1530,9 @@ Result AppletManager::StartApplication(const std::vector<u8>& parameter,
     active_slot = AppletSlot::Application;
 
     // Launch the title directly.
+#ifdef DOUBLE_SHOT_PRIVATE
+    next_app_mediatype = app_start_parameters->next_media_type;
+#endif
     auto process = NS::LaunchTitle(system, app_start_parameters->next_media_type,
                                    app_start_parameters->next_title_id);
     if (!process) {
@@ -1722,15 +1763,18 @@ void AppletManager::ButtonUpdateEvent(std::uintptr_t user_data, s64 cycles_late)
         LoadInputDevices();
     }
 
-    // NOTE: We technically do support loading and jumping to home menu even if it isn't
-    // initially registered. However since the home menu suspend is not bug-free, we don't
-    // want normal users who didn't launch the home menu accidentally pressing the home
-    // button binding and freezing their game, so for now, gate it to only environments
-    // where the home menu was already loaded by the user (last condition).
+    // Upstream gates on an already-running menu. The private build also permits the
+    // native on-demand APT path when the user's required system titles are installed.
 
-    if (GetAppletSlot(AppletSlot::HomeMenu)->registered) {
+    if (GetAppletSlot(AppletSlot::HomeMenu)->registered
+#ifdef DOUBLE_SHOT_PRIVATE
+        || DoubleShot::NativeHomeAvailable
+#endif
+    ) {
         const bool home_state = home_button->GetStatus();
         if (home_state && !last_home_button_state) {
+            LOG_INFO(Service_APT, "HOME pressed; native menu registered={}",
+                     GetAppletSlot(AppletSlot::HomeMenu)->registered);
             SendNotification(Notification::HomeButtonSingle);
         }
         last_home_button_state = home_state;

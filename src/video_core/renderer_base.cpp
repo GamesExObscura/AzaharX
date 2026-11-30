@@ -3,6 +3,9 @@
 // Refer to the license.txt file included.
 
 #include "common/settings.h"
+#ifdef DOUBLE_SHOT_PRIVATE
+#include "common/double_shot.h"
+#endif
 #include "core/core.h"
 #include "core/frontend/emu_window.h"
 #include "core/tracer/recorder.h"
@@ -41,6 +44,29 @@ void RendererBase::UpdateCurrentFramebufferLayout(bool is_portrait_mode) {
 }
 
 void RendererBase::EndFrame() {
+#ifdef DOUBLE_SHOT_PRIVATE
+    static auto next = DoubleShot::Clock::time_point{};
+    if (DoubleShot::Connected && Settings::GetWorkingGraphicsAPI() != Settings::GraphicsAPI::Software &&
+        !IsScreenshotPending() && DoubleShot::Clock::now() >= next) {
+        next = DoubleShot::Clock::now() + std::chrono::milliseconds(33);
+        auto pixels = std::make_shared<DoubleShot::Picture>(DoubleShot::Width * DoubleShot::Height);
+        const auto generation = DoubleShot::Generation.load();
+        auto layout = Layout::SingleFrameLayout(DoubleShot::Width, DoubleShot::Height, true, false);
+        layout.bottom_screen = {0, 0, DoubleShot::Width, DoubleShot::Height};
+        layout.render_3d_mode = Settings::StereoRenderOption::Off;
+        RequestScreenshot(pixels->data(), [pixels, generation](bool flip) {
+            if (flip) for (unsigned i = 0; i < DoubleShot::Height / 2; ++i) {
+                auto line = pixels->begin() + i * DoubleShot::Width;
+                std::swap_ranges(line, line + DoubleShot::Width,
+                    pixels->begin() + (DoubleShot::Height - 1 - i) * DoubleShot::Width);
+            }
+            for (auto& pixel : *pixels) pixel &= 0x00ffffff;
+            std::lock_guard lock(DoubleShot::FrameMutex);
+            if (DoubleShot::Connected && DoubleShot::Generation == generation)
+                DoubleShot::CurrentFrame = pixels;
+        }, layout);
+    }
+#endif
     current_frame++;
 
     system.perf_stats->EndSystemFrame();
@@ -57,6 +83,7 @@ bool RendererBase::IsScreenshotPending() const {
 
 void RendererBase::RequestScreenshot(void* data, std::function<void(bool)> callback,
                                      const Layout::FramebufferLayout& layout) {
+    std::lock_guard lock(settings.screenshot_request_mutex);
     if (settings.screenshot_requested) {
         LOG_ERROR(Render, "A screenshot is already requested or in progress, ignoring the request");
         return;

@@ -3,6 +3,8 @@
 // Refer to the license.txt file included.
 
 #pragma once
+#include <functional>
+#include <vector>
 
 #include <span>
 #include <vector>
@@ -25,8 +27,17 @@ public:
     ~NfcDevice();
 
     bool LoadAmiibo(std::string filename);
+    using RemoteWriter = std::function<bool(std::span<const u8>)>;
+    bool LoadAmiiboData(std::span<const u8> bytes, const std::string& filename, RemoteWriter writer = {});
     void UnloadAmiibo();
     void CloseAmiibo();
+
+private:
+    // Live connections are deliberately not included in savestates.
+    RemoteWriter remote_writer;
+    std::vector<u8> remote_bytes;
+
+public:
 
     void Initialize();
     void Finalize();

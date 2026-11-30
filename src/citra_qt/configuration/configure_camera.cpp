@@ -20,15 +20,21 @@
 #include "common/apple_authorization.h"
 #endif
 
-const std::array<std::string, 3> ConfigureCamera::Implementations = {
+decltype(ConfigureCamera::Implementations) ConfigureCamera::Implementations = {
     "blank", /* Blank */
     "image", /* Image */
-    "qt"     /* System Camera */
+    "qt",    /* System Camera */
+#ifdef DOUBLE_SHOT_PRIVATE
+    "double_shot",
+#endif
 };
 
 ConfigureCamera::ConfigureCamera(QWidget* parent)
     : QWidget(parent), ui(std::make_unique<Ui::ConfigureCamera>()) {
     ui->setupUi(this);
+#ifdef DOUBLE_SHOT_PRIVATE
+    ui->image_source->addItem(tr("Double Shot"));
+#endif
     // Load settings
     camera_name = Settings::values.camera_name;
     camera_config = Settings::values.camera_config;
@@ -126,6 +132,9 @@ void ConfigureCamera::UpdateImageSourceUI() {
     switch (image_source) {
     case 0: /* blank */
     case 2: /* system camera */
+#ifdef DOUBLE_SHOT_PRIVATE
+    case 3: /* Double Shot */
+#endif
         ui->prompt_before_load->setHidden(true);
         ui->prompt_before_load->setChecked(false);
         ui->camera_file_label->setHidden(true);

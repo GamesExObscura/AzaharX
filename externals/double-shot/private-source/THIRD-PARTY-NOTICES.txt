@@ -1,0 +1,15 @@
+Protocol reference: libdrc, Mema Hacking and contributors.
+Pinned snapshot: GaryOderNichts/libdrc fe2eb2a1f5976f155c4576e6d904e606414bba8a.
+The input wire layout is a protocol reference; this package uses its own
+structured decoder and original host/receiver lifecycle code.
+
+The CemuX host encoder is adapted from BetaZay/Barista revision
+47ed20865bd3c0f65794c26087235c3794b354fc. The pinned encoder code is unchanged.
+See ../LICENSE-Barista.txt, ../encoder-provenance.json and the encoder's
+MINIH264_LICENSE and MINIH264_UPSTREAM.md for licensing and provenance.
+SDL2 is used by the receiver; provide its zlib license with the runtime.
+
+InputReport.cpp is an independently structured wire decoder informed by the
+public input protocol and parser. Keep attribution when reusing this module.
+Session.cpp is original host lifecycle policy, not Wii U firmware or a radio
+implementation. It does not implement or establish GamePad authentication.

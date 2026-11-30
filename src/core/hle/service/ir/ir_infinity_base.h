@@ -3,6 +3,7 @@
 // Refer to the license.txt file included.
 
 #pragma once
+#include <functional>
 
 #include <array>
 #include <deque>
@@ -20,6 +21,8 @@ namespace Service::IR {
 
 // Disney Infinity figure structure
 struct InfinityFigure {
+    using Writer = std::function<bool(std::span<const u8>)>;
+    Writer remote_writer;
     FileUtil::IOFile fig_file;
     bool present = false;
     std::array<u8, 320> data{};  // 5 sectors × 4 blocks × 16 bytes
@@ -68,8 +71,9 @@ public:
     bool IsActivated() const;
     
     // Figure management (called from GUI)
-    void SetFigure(u8 pad, std::span<const u8> figure_data, const std::string& path = "");
-    bool RemoveFigure(u8 pad);
+    void SetFigure(u8 pad, std::span<const u8> figure_data, const std::string& path = "",
+                   InfinityFigure::Writer writer = {});
+    bool RemoveFigure(u8 pad, bool transient_only = false);
     bool HasFigure(u8 pad) const;
     
     // Get figure data

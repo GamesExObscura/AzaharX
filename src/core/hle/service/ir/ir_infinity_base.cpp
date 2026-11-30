@@ -57,7 +57,8 @@ bool InfinityBase::IsActivated() const {
     return activated;
 }
 
-void InfinityBase::SetFigure(u8 pad, std::span<const u8> figure_data, const std::string& path) {
+void InfinityBase::SetFigure(u8 pad, std::span<const u8> figure_data, const std::string& path,
+                             InfinityFigure::Writer writer) {
     std::lock_guard lock(mutex);
     
     // pad: 0x01 = Hexagon (index 0), 0x02 = Round (index 1)
@@ -69,6 +70,7 @@ void InfinityBase::SetFigure(u8 pad, std::span<const u8> figure_data, const std:
     }
     
     auto& figure = figures[index];
+    figure.remote_writer = std::move(writer);
     
     // Copy figure data (up to 320 bytes)
     size_t copy_size = std::min(figure_data.size(), figure.data.size());
@@ -77,6 +79,8 @@ void InfinityBase::SetFigure(u8 pad, std::span<const u8> figure_data, const std:
     // Open file for saving changes
     if (!path.empty()) {
         figure.fig_file = FileUtil::IOFile(path, "rb+");
+    } else {
+        figure.fig_file = FileUtil::IOFile{};
     }
     
     figure.present = true;
@@ -87,7 +91,7 @@ void InfinityBase::SetFigure(u8 pad, std::span<const u8> figure_data, const std:
     LOG_INFO(Service_IR, "Infinity: Figure added to pad {:02X} with order {}", pad, figure.order);
 }
 
-bool InfinityBase::RemoveFigure(u8 pad) {
+bool InfinityBase::RemoveFigure(u8 pad, bool transient_only) {
     std::lock_guard lock(mutex);
     
     size_t index = (pad == 0x01) ? 0 : 1;
@@ -99,13 +103,14 @@ bool InfinityBase::RemoveFigure(u8 pad) {
     
     auto& figure = figures[index];
     
-    if (!figure.present) {
+    if (!figure.present || (transient_only && figure.fig_file.IsOpen())) {
         LOG_WARNING(Service_IR, "Infinity: No figure on pad {:02X}", pad);
         return false;
     }
     
     // Save before removing
     figure.Save();
+    figure.remote_writer = {};
     
     figure.queued_status = 0x01;  // Removed
     figure.status_pending = true;  // Will be sent on next ConnectionAlive
@@ -194,10 +199,18 @@ void InfinityBase::WriteBlock(u8 order, u8 sector, u8 block, const u8* data, u8*
     size_t offset = (sector * 4 * 16) + (block * 16);
     
     // Write data
-    std::memcpy(&figure->data[offset], data, 16);
-    
-    // Save to file
-    figure->Save();
+    if (figure->remote_writer) {
+        auto updated = figure->data;
+        std::memcpy(&updated[offset], data, 16);
+        if (!figure->remote_writer(updated)) {
+            reply_buf[1] = 0x80;
+            return;
+        }
+        figure->data = updated;
+    } else {
+        std::memcpy(&figure->data[offset], data, 16);
+        figure->Save();
+    }
     
     reply_buf[1] = 0x00;  // Success
 }

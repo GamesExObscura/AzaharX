@@ -153,6 +153,7 @@ u16 DspHle::Impl::RecvData(u32 register_number) {
 
     switch (GetDspState()) {
     case AudioCore::DspState::On:
+    case AudioCore::DspState::SleepPending:
         return 0;
     case AudioCore::DspState::Off:
     case AudioCore::DspState::Sleeping:
@@ -165,7 +166,7 @@ u16 DspHle::Impl::RecvData(u32 register_number) {
 
 bool DspHle::Impl::RecvDataIsReady(u32 register_number) const {
     ASSERT_MSG(register_number == 0, "Unknown register_number {}", register_number);
-    return true;
+    return dsp_state != DspState::SleepPending;
 }
 
 std::vector<u8> DspHle::Impl::PipeRead(DspPipe pipe_number, std::size_t length) {
@@ -250,8 +251,10 @@ void DspHle::Impl::PipeWrite(DspPipe pipe_number, std::span<const u8> buffer) {
         case StateChange::Sleep:
             LOG_INFO(Audio_DSP, "Application has requested sleep of DSP hardware");
             Sleep();
-            AudioPipeWriteStructAddresses();
-            dsp_state = DspState::Sleeping;
+            // Only initialization and wakeup publish DSP structure addresses. A sleep
+            // request must drain the waiting audio thread before acknowledging stop.
+            dsp_state = DspState::SleepPending;
+            interrupt_handler(InterruptType::Pipe, DspPipe::Audio);
             break;
         default:
             LOG_ERROR(Audio_DSP,
@@ -459,6 +462,9 @@ bool DspHle::Impl::Tick() {
 }
 
 void DspHle::Impl::AudioTickCallback(s64 cycles_late) {
+    if (dsp_state == DspState::SleepPending) {
+        dsp_state = DspState::Sleeping;
+    }
     if (Tick()) {
         // TODO(merry): Signal all the other interrupts as appropriate.
         interrupt_handler(InterruptType::Pipe, DspPipe::Audio);

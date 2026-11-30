@@ -33,6 +33,11 @@ with or endorsed by the Azahar team.
   swap figures while you play.
 - **Disney Infinity base emulation.** Use **Tools → Manage Disney Infinity** to
   load and swap figures and play sets.
+- **Double Shot.** Stream the bottom screen to a Windows handheld, with controls,
+  touch, motion, rumble, microphone and camera, plus native HOME handling and
+  virtual amiibo and toys-to-life portal access. See [DOUBLE_SHOT.md](DOUBLE_SHOT.md).
+- **Wii U / 3DS Link with CemuX.** Pair AzaharX with CemuX for games that connect
+  a Wii U and a 3DS. See [WIIU_3DS_LINK.md](WIIU_3DS_LINK.md).
 - **Automatic render-thread delays.** Games that need a render-thread delay to
   run at the right speed get one automatically, so there's no need to set
   "Delay game render thread" yourself. If you do set it, your value is used

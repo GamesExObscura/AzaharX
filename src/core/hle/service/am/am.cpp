@@ -13,6 +13,9 @@
 #include "common/archives.h"
 #include "common/common_paths.h"
 #include "common/file_util.h"
+#ifdef DOUBLE_SHOT_PRIVATE
+#include "common/home_catalog.h"
+#endif
 #include "common/hacks/hack_manager.h"
 #include "common/logging/log.h"
 #include "common/string_util.h"
@@ -48,6 +51,31 @@ SERIALIZE_EXPORT_IMPL(Service::AM::Module)
 SERVICE_CONSTRUCT_IMPL(Service::AM::Module)
 
 namespace Service::AM {
+
+#ifdef DOUBLE_SHOT_PRIVATE
+namespace {
+std::mutex grid_titles_mutex;
+std::vector<GridTitle> grid_titles;
+}
+void SetGridTitles(std::vector<GridTitle> titles) {
+    std::lock_guard lock(grid_titles_mutex);
+    grid_titles=std::move(titles);
+}
+std::vector<GridTitle> GetGridTitles() {
+    std::lock_guard lock(grid_titles_mutex);
+    return grid_titles;
+}
+std::optional<GridTitle> FindGridTitle(u64 id) {
+    std::lock_guard lock(grid_titles_mutex);
+    const auto found=std::ranges::find(grid_titles,id,&GridTitle::id);
+    return found==grid_titles.end()?std::nullopt:std::make_optional(*found);
+}
+static std::vector<u64> HomeDiscoveryIds(std::span<const u64> original,u64 caller) {
+    std::vector<u64> local;
+    for (const auto& title:GetGridTitles()) if (FileUtil::Exists(title.path)) local.push_back(title.id);
+    return HomeCatalog::DiscoveryIds(original,local,caller);
+}
+#endif
 
 constexpr u16 PLATFORM_CTR = 0x0004;
 constexpr u16 CATEGORY_SYSTEM = 0x0010;
@@ -1309,6 +1337,16 @@ std::string GetTitleContentPath(Service::FS::MediaType media_type, u64 tid, std:
             content_path += "00000000/";
         }
     }
+#ifdef DOUBLE_SHOT_PRIVATE
+    else if (!update && media_type==FS::MediaType::SDMC && !FileUtil::Exists(tmd_path)) {
+        if (const auto title=FindGridTitle(tid)) {
+            if (index==0) return title->path;
+            FileSys::NCCHContainer content(title->path,0,static_cast<u32>(index));
+            if (index<8 && content.Load()==Loader::ResultStatus::Success && content.IsNCSD())
+                return title->path;
+        }
+    }
+#endif
 
     return fmt::format("{}{:08x}.app", content_path, content_id);
 }
@@ -1457,6 +1495,17 @@ void Module::ScanForTitlesImpl(Service::FS::MediaType media_type) {
         }
     }
 
+#ifdef DOUBLE_SHOT_PRIVATE
+    if (media_type==FS::MediaType::SDMC) {
+        auto& ids=am_title_list[static_cast<u32>(media_type)];
+        for (const auto& title:GetGridTitles()) {
+            if (std::ranges::find(ids,title.id)==ids.end() && FileUtil::Exists(title.path) &&
+                !FileUtil::Exists(GetTitleMetadataPath(media_type,title.id))) {
+                ids.push_back(title.id);
+            }
+        }
+    }
+#endif
     LOG_DEBUG(Service_AM, "Finished title scan for media_type={}", static_cast<int>(media_type));
 }
 
@@ -1543,7 +1592,12 @@ void Module::Interface::GetNumPrograms(Kernel::HLERequestContext& ctx) {
         std::scoped_lock lock(am->am_lists_mutex);
         IPC::RequestBuilder rb = rp.MakeBuilder(2, 0);
         rb.Push(ResultSuccess);
+#ifdef DOUBLE_SHOT_PRIVATE
+        const auto caller=ctx.ClientThread()->owner_process.lock()->codeset->program_id;
+        rb.Push<u32>(static_cast<u32>(HomeCatalog::VisibleTo(am->am_title_list[media_type],caller,media_type).size()));
+#else
         rb.Push<u32>(static_cast<u32>(am->am_title_list[media_type].size()));
+#endif
     }
 }
 
@@ -1990,10 +2044,19 @@ void Module::Interface::GetProgramList(Kernel::HLERequestContext& ctx) {
         }
 
         std::scoped_lock lock(am->am_lists_mutex);
-        u32 media_count = static_cast<u32>(am->am_title_list[media_type].size());
+#ifdef DOUBLE_SHOT_PRIVATE
+        const auto caller=ctx.ClientThread()->owner_process.lock()->codeset->program_id;
+        const auto visible=HomeCatalog::VisibleTo(am->am_title_list[media_type],caller,media_type);
+        if (HomeCatalog::IsHomeProgram(caller) && media_type==1)
+            LOG_INFO(Service_AM,"HOME catalog list: {} IDs, selector present={}",visible.size(),
+                std::ranges::find(visible,HomeCatalog::SelectorId)!=visible.end());
+#else
+        const auto& visible=am->am_title_list[media_type];
+#endif
+        u32 media_count = static_cast<u32>(visible.size());
         u32 copied = std::min(media_count, count);
 
-        title_ids_output.Write(am->am_title_list[media_type].data(), 0, copied * sizeof(u64));
+        title_ids_output.Write(visible.data(), 0, copied * sizeof(u64));
 
         IPC::RequestBuilder rb = rp.MakeBuilder(2, 0);
         rb.Push(ResultSuccess);
@@ -2054,6 +2117,19 @@ Result GetTitleInfoFromList(Core::System& system, std::span<const u64> title_id_
             TitleInfo title_info = {};
             title_info.tid = title_id_list[i];
 
+#ifdef DOUBLE_SHOT_PRIVATE
+            if (media_type==FS::MediaType::SDMC && !FileUtil::Exists(tmd_path)) {
+                if (const auto title=FindGridTitle(title_id_list[i]);title && FileUtil::Exists(title->path)) {
+                    if (title->id==HomeCatalog::SelectorId)
+                        LOG_INFO(Service_AM,"HOME catalog selector title info supplied");
+                    title_info.size=title->size;
+                    title_info.version=title->version;
+                    title_info.type=0x40;
+                    title_info_out.push_back(title_info);
+                    continue;
+                }
+            }
+#endif
             FileSys::TitleMetadata tmd;
             if (tmd.Load(tmd_path) == Loader::ResultStatus::Success) {
                 // TODO(shinyquagsire23): This is the total size of all files this process owns,
@@ -2236,6 +2312,14 @@ void Module::Interface::DeleteUserProgram(Kernel::HLERequestContext& ctx) {
     LOG_DEBUG(Service_AM, "title_id={:016X}", title_id);
 
     IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
+#ifdef DOUBLE_SHOT_PRIVATE
+    if (media_type==FS::MediaType::SDMC && FindGridTitle(title_id) &&
+        !FileUtil::Exists(GetTitleMetadataPath(media_type,title_id))) {
+        rb.Push(Result(ErrorDescription::NotAuthorized,ErrorModule::AM,
+                       ErrorSummary::NotSupported,ErrorLevel::Permanent));
+        return;
+    }
+#endif
     u16 category = static_cast<u16>((title_id >> 32) & 0xFFFF);
     u8 variation = static_cast<u8>(title_id & 0xFF);
     if (category & CATEGORY_SYSTEM || category & CATEGORY_DLP || variation & VARIATION_SYSTEM) {
@@ -2800,6 +2884,14 @@ void Module::Interface::GetNumTickets(Kernel::HLERequestContext& ctx) {
 
     std::scoped_lock lock(am->am_lists_mutex);
     u32 ticket_count = static_cast<u32>(am->am_ticket_list.size());
+#ifdef DOUBLE_SHOT_PRIVATE
+    const auto caller=ctx.ClientThread()->owner_process.lock()->codeset->program_id;
+    if (HomeCatalog::IsHomeProgram(caller) && !HomeCatalog::Snapshot().root.empty()) {
+        std::vector<u64> ids;
+        for (const auto& item:am->am_ticket_list) ids.push_back(item.first);
+        ticket_count=static_cast<u32>(HomeDiscoveryIds(ids,caller).size());
+    }
+#endif
 
     IPC::RequestBuilder rb = rp.MakeBuilder(2, 0);
     rb.Push(ResultSuccess);
@@ -2816,6 +2908,21 @@ void Module::Interface::GetTicketList(Kernel::HLERequestContext& ctx) {
 
     u32 tickets_written = 0;
     std::scoped_lock lock(am->am_lists_mutex);
+#ifdef DOUBLE_SHOT_PRIVATE
+    const auto caller=ctx.ClientThread()->owner_process.lock()->codeset->program_id;
+    if (HomeCatalog::IsHomeProgram(caller) && !HomeCatalog::Snapshot().root.empty()) {
+        // HOME uses IDs for local icon discovery; no ticket blobs or database are synthesized.
+        std::vector<u64> original;
+        for (const auto& item:am->am_ticket_list) original.push_back(item.first);
+        const auto ids=HomeDiscoveryIds(original,caller);
+        const auto begin=std::min<std::size_t>(ticket_index,ids.size());
+        const auto count=std::min<std::size_t>(ticket_list_count,ids.size()-begin);
+        if (count) ticket_tids_out.Write(ids.data()+begin,0,count*sizeof(u64));
+        IPC::RequestBuilder rb=rp.MakeBuilder(2,2);
+        rb.Push(ResultSuccess);rb.Push<u32>(static_cast<u32>(count));rb.PushMappedBuffer(ticket_tids_out);
+        return;
+    }
+#endif
     auto it = am->am_ticket_list.begin();
     std::advance(it, std::min(static_cast<size_t>(ticket_index), am->am_ticket_list.size()));
 

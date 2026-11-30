@@ -9,6 +9,9 @@
 #include "common/archives.h"
 #include "common/common_types.h"
 #include "common/file_util.h"
+#ifdef DOUBLE_SHOT_PRIVATE
+#include "common/home_catalog.h"
+#endif
 #include "common/logging/log.h"
 #include "core/file_sys/archive_artic.h"
 #include "core/file_sys/archive_extsavedata.h"
@@ -186,7 +189,16 @@ std::string GetExtSaveDataPath(std::string_view mount_point, const Path& path) {
     ExtSaveDataArchivePath path_data;
     std::memcpy(&path_data, vec_data.data(), sizeof(path_data));
 
-    return fmt::format("{}{:08X}/{:08X}/", mount_point, path_data.save_high, path_data.save_low);
+    auto result=fmt::format("{}{:08X}/{:08X}/", mount_point, path_data.save_high, path_data.save_low);
+#ifdef DOUBLE_SHOT_PRIVATE
+    // The normal archive factory fixes the media; HOME can pass zero in the path.
+    const u32 effective_media=mount_point.find("Nintendo 3DS/")!=std::string_view::npos?1:0;
+    result=HomeCatalog::RouteExt(std::move(result),effective_media,path_data.save_high,path_data.save_low);
+    if (HomeCatalog::IsHomeArchive(path_data.save_low))
+        LOG_INFO(Service_FS,"HOME bank archive: media={} high={} path={}",effective_media,
+            static_cast<u32>(path_data.save_high),result);
+#endif
+    return result;
 }
 
 std::string GetExtDataContainerPath(std::string_view mount_point, bool shared) {

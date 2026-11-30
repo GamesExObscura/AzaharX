@@ -3,6 +3,8 @@
 // Refer to the license.txt file included.
 
 #pragma once
+#include <functional>
+#include <span>
 
 #include <array>
 #include <atomic>
@@ -51,6 +53,9 @@ private:
 };
 
 struct Skylander final {
+    using Writer = std::function<bool(std::span<const u8>)>;
+    Writer remote_writer;
+    bool remote_mounted = false;
     FileUtil::IOFile sky_file;
     u8 status = 0;
     std::queue<u8> queued_status;
@@ -79,8 +84,9 @@ public:
     void QueryBlock(u8 sky_num, u8 block, u8* reply_buf);
     void WriteBlock(u8 sky_num, u8 block, const u8* to_write_buf, u8* reply_buf);
 
-    bool RemoveSkylander(u8 sky_num);
-    u8 LoadSkylander(u8* data, FileUtil::IOFile sky_file);
+    bool RemoveSkylander(u8 sky_num, bool transient_only = false);
+    u8 LoadSkylander(u8* data, FileUtil::IOFile sky_file, Skylander::Writer writer = {});
+    bool PlaceRemoteSkylander(u8 slot, std::span<const u8> data, Skylander::Writer writer = {});
 
 private:
     static bool IsSkylanderNumberValid(u8 sky_num);

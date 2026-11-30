@@ -10,6 +10,9 @@
 #include "common/archives.h"
 #include "common/common_types.h"
 #include "common/file_util.h"
+#ifdef DOUBLE_SHOT_PRIVATE
+#include "common/home_catalog.h"
+#endif
 #include "core/file_sys/archive_artic.h"
 #include "core/file_sys/archive_systemsavedata.h"
 #include "core/file_sys/errors.h"
@@ -26,7 +29,11 @@ std::string GetSystemSaveDataPath(std::string_view mount_point, const Path& path
     u32 save_high;
     std::memcpy(&save_low, &vec_data[4], sizeof(u32));
     std::memcpy(&save_high, &vec_data[0], sizeof(u32));
-    return fmt::format("{}{:08X}/{:08X}/", mount_point, save_low, save_high);
+    auto result=fmt::format("{}{:08X}/{:08X}/", mount_point, save_low, save_high);
+#ifdef DOUBLE_SHOT_PRIVATE
+    result=HomeCatalog::RouteSystem(std::move(result),save_high,save_low);
+#endif
+    return result;
 }
 
 std::string GetSystemSaveDataContainerPath(std::string_view mount_point) {

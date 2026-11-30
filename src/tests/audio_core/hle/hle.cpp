@@ -4,6 +4,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <fmt/core.h>
+#include <cstdlib>
 
 #include "audio_core/hle/decoder.h"
 #include "audio_core/hle/hle.h"
@@ -13,6 +14,115 @@
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/memory.h"
+
+TEST_CASE("DSP firmware sleep protocol reference", "[audio_core][lle][sleep-reference]") {
+    const auto path = std::getenv("DOUBLE_SHOT_DSP_REFERENCE");
+    if (!path) {
+        SKIP("Requires the user's DSP component, kept outside the distributable");
+    }
+    Core::System system;
+    Memory::MemorySystem memory{system};
+    Core::Timing timing(1, 100);
+    Kernel::KernelSystem kernel(memory, timing, [] {}, Kernel::MemoryMode::NewProd, 1);
+    AudioCore::DspLle dsp(system, memory, timing, true);
+    FileUtil::IOFile file(path, "rb");
+    REQUIRE(file.IsOpen());
+    std::vector<u8> firmware(file.GetSize());
+    REQUIRE(file.ReadBytes(firmware.data(), firmware.size()) == firmware.size());
+    unsigned interrupts = 0;
+    dsp.SetInterruptHandler([&](Service::DSP::InterruptType, AudioCore::DspPipe) {
+        ++interrupts;
+    });
+    dsp.LoadComponent(firmware);
+    auto advance = [&] {
+        timing.GetTimer(0)->AddTicks(timing.GetTimer(0)->GetDowncount());
+        timing.GetTimer(0)->Advance();
+        timing.GetTimer(0)->SetNextSlice();
+    };
+    std::array<u8, 4> command{};
+    dsp.PipeWrite(AudioCore::DspPipe::Audio, command);
+    dsp.SetSemaphore(0x4000);
+    for (unsigned i = 0; i < 20000 && dsp.GetPipeReadableSize(AudioCore::DspPipe::Audio) < 32; ++i) {
+        advance();
+    }
+    REQUIRE(dsp.GetPipeReadableSize(AudioCore::DspPipe::Audio) >= 32);
+    const auto variables = dsp.PipeRead(AudioCore::DspPipe::Audio,
+                                      dsp.GetPipeReadableSize(AudioCore::DspPipe::Audio));
+    const auto counter_address = static_cast<u16>(variables[2] | variables[3] << 8);
+    auto counter = memory.GetDspMemory(0x40000 + counter_address * 2);
+    counter[0] = 4;
+    counter[1] = 0;
+    dsp.SetSemaphore(0x4000);
+    for (unsigned i = 0; i < 100; ++i) {
+        advance();
+    }
+    const auto before = interrupts;
+    const auto start = timing.GetGlobalTimeUs();
+    command[0] = 3;
+    dsp.PipeWrite(AudioCore::DspPipe::Audio, command);
+    bool acknowledged = false;
+    for (unsigned i = 0; i < 20000; ++i) {
+        if (dsp.RecvDataIsReady(0) && dsp.RecvData(0) == 1) {
+            acknowledged = true;
+            break;
+        }
+        advance();
+    }
+    fmt::print("Firmware sleep: ack={}us, interrupts={}, pipe_bytes={}\n",
+               (timing.GetGlobalTimeUs() - start).count(), interrupts - before,
+               dsp.GetPipeReadableSize(AudioCore::DspPipe::Audio));
+    REQUIRE(acknowledged);
+    CHECK(dsp.GetPipeReadableSize(AudioCore::DspPipe::Audio) == 0);
+}
+
+TEST_CASE("DSP sleep does not publish initialization data", "[audio_core][hle][sleep]") {
+    Core::System system;
+    Memory::MemorySystem memory{system};
+    Core::Timing timing(1, 100);
+    AudioCore::DspHle dsp(system, memory, timing);
+    unsigned interrupts = 0;
+    dsp.SetInterruptHandler([&](Service::DSP::InterruptType, AudioCore::DspPipe) {
+        ++interrupts;
+    });
+
+    std::array<u8, 4> command{};
+    dsp.PipeWrite(AudioCore::DspPipe::Audio, command);
+    const auto addresses = dsp.PipeRead(AudioCore::DspPipe::Audio, 32);
+    REQUIRE(addresses.size() == 32);
+    REQUIRE(interrupts == 1);
+
+    for (unsigned cycle = 0; cycle < 8; ++cycle) {
+        const auto before_sleep = interrupts;
+        command[0] = 3;
+        dsp.PipeWrite(AudioCore::DspPipe::Audio, command);
+        CHECK_FALSE(dsp.RecvDataIsReady(0));
+        CHECK(dsp.RecvData(0) == 0);
+        CHECK(dsp.GetPipeReadableSize(AudioCore::DspPipe::Audio) == 0);
+        CHECK(interrupts == before_sleep + 1);
+        for (unsigned i = 0; i < 20000 && !dsp.RecvDataIsReady(0); ++i) {
+            timing.GetTimer(0)->AddTicks(timing.GetTimer(0)->GetDowncount());
+            timing.GetTimer(0)->Advance();
+            timing.GetTimer(0)->SetNextSlice();
+        }
+        CHECK(dsp.RecvDataIsReady(0));
+        CHECK(dsp.RecvData(0) == 1);
+        CHECK(dsp.GetPipeReadableSize(AudioCore::DspPipe::Audio) == 0);
+        CHECK(interrupts == before_sleep + 1);
+
+        command[0] = 2;
+        dsp.PipeWrite(AudioCore::DspPipe::Audio, command);
+        CHECK(dsp.RecvData(0) == 0);
+        CHECK(interrupts == before_sleep + 2);
+        CHECK(dsp.PipeRead(AudioCore::DspPipe::Audio, 32) == addresses);
+    }
+
+    const auto before_shutdown = interrupts;
+    command[0] = 1;
+    dsp.PipeWrite(AudioCore::DspPipe::Audio, command);
+    CHECK(dsp.RecvData(0) == 1);
+    CHECK(dsp.GetPipeReadableSize(AudioCore::DspPipe::Audio) == 0);
+    CHECK(interrupts == before_shutdown);
+}
 
 TEST_CASE("DSP LLE vs HLE", "[audio_core][hle]") {
     Core::System system;

@@ -22,6 +22,7 @@ namespace {
 // Infinity get exactly the stock behavior they always had.
 bool IsRunningSSA() {
     auto& system = Core::System::GetInstance();
+    if (!system.IsPoweredOn()) return false;
     auto process = system.Kernel().GetCurrentProcess();
     if (!process || !process->codeset) return false;
     const u64 title_id = process->codeset->program_id;
@@ -480,14 +481,24 @@ void SkylanderPortal::WriteBlock(u8 sky_num, u8 block, const u8* to_write_buf, u
 
     if (skylander.status & 1) {
         reply_buf[1] = (0x10 | sky_num);
-        memcpy(skylander.data.data() + (block * 0x10), to_write_buf, 0x10);
-        skylander.Save();
+        if (skylander.remote_writer) {
+            auto updated = skylander.data;
+            memcpy(updated.data() + (block * 0x10), to_write_buf, 0x10);
+            if (!skylander.remote_writer(updated)) {
+                reply_buf[1] = 0x01;
+                return;
+            }
+            skylander.data = updated;
+        } else {
+            memcpy(skylander.data.data() + (block * 0x10), to_write_buf, 0x10);
+            skylander.Save();
+        }
     } else {
         reply_buf[1] = 0x01;
     }
 }
 
-bool SkylanderPortal::RemoveSkylander(u8 sky_num) {
+bool SkylanderPortal::RemoveSkylander(u8 sky_num, bool transient_only) {
     if (!IsSkylanderNumberValid(sky_num))
         return false;
 
@@ -495,7 +506,13 @@ bool SkylanderPortal::RemoveSkylander(u8 sky_num) {
     std::lock_guard lock(sky_mutex);
     auto& skylander = skylanders[sky_num];
 
+    if (transient_only && skylander.sky_file.IsOpen()) {
+        return false;
+    }
     skylander.Save();
+    skylander.sky_file.Close();
+    skylander.remote_writer = {};
+    skylander.remote_mounted = false;
 
     if (skylander.status & Skylander::READY) {
         skylander.status = Skylander::REMOVING;
@@ -507,7 +524,7 @@ bool SkylanderPortal::RemoveSkylander(u8 sky_num) {
     return false;
 }
 
-u8 SkylanderPortal::LoadSkylander(u8* buf, FileUtil::IOFile in_file) {
+u8 SkylanderPortal::LoadSkylander(u8* buf, FileUtil::IOFile in_file, Skylander::Writer writer) {
     std::lock_guard lock(sky_mutex);
 
     u32 sky_serial = 0;
@@ -518,8 +535,8 @@ u8 SkylanderPortal::LoadSkylander(u8* buf, FileUtil::IOFile in_file) {
     u8 found_slot = 0xFF;
 
     // mimics spot retaining on the portal
-    for (u8 i = 0; i < 8; i++) {
-        if ((skylanders[i].status & 1) == 0) {
+    for (u8 i = 0; i < MAX_SKYLANDERS; i++) {
+        if ((skylanders[i].status & 1) == 0 && !skylanders[i].remote_mounted) {
             if (skylanders[i].last_id == sky_serial) {
                 found_slot = i;
                 break;
@@ -535,6 +552,8 @@ u8 SkylanderPortal::LoadSkylander(u8* buf, FileUtil::IOFile in_file) {
         Skylander& thesky = skylanders[found_slot];
         memcpy(thesky.data.data(), buf, thesky.data.size());
         thesky.sky_file = std::move(in_file);
+        thesky.remote_writer = std::move(writer);
+        thesky.remote_mounted = false;
         thesky.last_id = sky_serial;
 
         if (IsRunningSSA()) {
@@ -563,6 +582,46 @@ u8 SkylanderPortal::LoadSkylander(u8* buf, FileUtil::IOFile in_file) {
     }
 
     return found_slot;
+}
+
+bool SkylanderPortal::PlaceRemoteSkylander(u8 slot, std::span<const u8> data, Skylander::Writer writer) {
+    if (slot >= MAX_SKYLANDERS || (!data.empty() && data.size() != 1024)) return false;
+    std::lock_guard lock(sky_mutex);
+    auto& target = skylanders[slot];
+    if (target.sky_file.IsOpen() || ((target.status & 1) && !target.remote_mounted)) return false;
+    if (!data.empty()) {
+        for (unsigned i = 0; i < MAX_SKYLANDERS; ++i) {
+            const auto& other = skylanders[i];
+            if (i != slot && ((other.status & 1) || other.remote_mounted) && std::equal(data.begin(), data.begin() + 4, other.data.begin()))
+                return false;
+        }
+    }
+    const bool present = (target.status & 1) != 0;
+    target.queued_status = {};
+    if (present) {
+        target.queued_status.push(Skylander::REMOVING);
+        target.queued_status.push(Skylander::REMOVED);
+    }
+    target.remote_writer = std::move(writer);
+    target.remote_mounted = !data.empty();
+    if (data.empty()) {
+        target.remote_writer = {};
+        target.status = present ? Skylander::REMOVING : Skylander::REMOVED;
+    } else {
+        std::ranges::copy(data, target.data.begin());
+        memcpy(&target.last_id, data.data(), sizeof(target.last_id));
+        if (IsRunningSSA()) {
+            // Keep the accepted Spyro's Adventure immediate-ready path.
+            target.queued_status = {};
+            target.status = Skylander::READY;
+            InjectSSASlotState(slot, target.data.data(), target.data.size());
+        } else {
+            target.status = Skylander::ADDED;
+            target.queued_status.push(Skylander::ADDED);
+            target.queued_status.push(Skylander::READY);
+        }
+    }
+    return true;
 }
 
 bool SkylanderPortal::IsSkylanderNumberValid(u8 sky_num) {

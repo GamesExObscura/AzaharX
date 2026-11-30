@@ -35,7 +35,11 @@ public slots:
 
 private:
     enum class CameraPosition { RearRight, Front, RearLeft, RearBoth, Null };
+#ifdef DOUBLE_SHOT_PRIVATE
+    static const std::array<std::string, 4> Implementations;
+#else
     static const std::array<std::string, 3> Implementations;
+#endif
     /// Record the current configuration
     void RecordConfig();
     /// Updates camera mode

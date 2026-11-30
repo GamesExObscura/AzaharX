@@ -8,6 +8,9 @@
 #include "common/memory_detect.h"
 #include "common/microprofile.h"
 #include "common/settings.h"
+#ifdef DOUBLE_SHOT_PRIVATE
+#include "common/double_shot_layout.h"
+#endif
 #include "core/core.h"
 #include "core/frontend/emu_window.h"
 #include "video_core/gpu.h"
@@ -1295,7 +1298,11 @@ void RendererVulkan::SwapBuffers() {
     system.perf_stats->StartSwap();
     screenRendered = false;
 #ifndef ANDROID
-    if (Settings::values.layout_option.GetValue() == Settings::LayoutOption::SeparateWindows) {
+    if (Settings::values.layout_option.GetValue() == Settings::LayoutOption::SeparateWindows
+#ifdef DOUBLE_SHOT_PRIVATE
+        && DoubleShot::ShowPcSecondaryWindow()
+#endif
+    ) {
         ASSERT(secondary_window);
         secondaryWindowEnabled = true;
     } else {
@@ -1311,15 +1318,28 @@ void RendererVulkan::SwapBuffers() {
     }
 #endif
 
+#ifdef DOUBLE_SHOT_PRIVATE
+    const auto layout = DoubleShot::PcPresentationLayout(
+        render_window.GetFramebufferLayout(), DoubleShot::Connected);
+#else
     const Layout::FramebufferLayout& layout = render_window.GetFramebufferLayout();
+#endif
     PrepareRendertarget();
     RenderScreenshot();
     isSecondaryWindow = false;
     RenderToWindow(main_present_window, layout, false);
 #ifndef ANDROID
-    if (Settings::values.layout_option.GetValue() == Settings::LayoutOption::SeparateWindows) {
+    if (Settings::values.layout_option.GetValue() == Settings::LayoutOption::SeparateWindows
+#ifdef DOUBLE_SHOT_PRIVATE
+        && DoubleShot::ShowPcSecondaryWindow()
+#endif
+    ) {
         ASSERT(secondary_window);
         const auto& secondary_layout = secondary_window->GetFramebufferLayout();
+#ifdef DOUBLE_SHOT_PRIVATE
+        if (DoubleShot::PcHadRemote && secondary_layout.bottom_screen_enabled)
+            ++DoubleShot::PcRestoredFrames;
+#endif
         if (!secondary_present_window_ptr) {
             secondary_present_window_ptr = std::make_unique<PresentWindow>(
                 *secondary_window, instance, scheduler, IsLowRefreshRate());
@@ -1352,7 +1372,7 @@ void RendererVulkan::SwapBuffers() {
 }
 
 void RendererVulkan::RenderScreenshot() {
-    if (!settings.screenshot_requested.exchange(false)) {
+    if (!settings.screenshot_requested) {
         return;
     }
 
@@ -1360,7 +1380,9 @@ void RendererVulkan::RenderScreenshot() {
         RenderScreenshotWithStagingCopy();
     }
 
-    settings.screenshot_complete_callback(false);
+    auto completed = std::move(settings.screenshot_complete_callback);
+    settings.screenshot_requested = false;
+    completed(false);
 }
 
 void RendererVulkan::RenderScreenshotWithStagingCopy() {

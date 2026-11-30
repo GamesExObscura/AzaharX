@@ -15,6 +15,9 @@
 #include "core/frontend/framebuffer_layout.h"
 #include "core/memory.h"
 #include "video_core/pica/pica_core.h"
+#ifdef DOUBLE_SHOT_PRIVATE
+#include "common/double_shot_layout.h"
+#endif
 #include "video_core/renderer_opengl/gl_state.h"
 #include "video_core/renderer_opengl/gl_texture_mailbox.h"
 #include "video_core/renderer_opengl/post_processing_opengl.h"
@@ -107,7 +110,11 @@ void RendererOpenGL::SwapBuffers() {
         secondaryWindowEnabled = false;
     }
 #else
-    if (Settings::values.layout_option.GetValue() == Settings::LayoutOption::SeparateWindows) {
+    if (Settings::values.layout_option.GetValue() == Settings::LayoutOption::SeparateWindows
+#ifdef DOUBLE_SHOT_PRIVATE
+        && DoubleShot::ShowPcSecondaryWindow()
+#endif
+    ) {
         ASSERT(secondary_window);
         secondaryWindowEnabled = true;
     } else {
@@ -124,7 +131,12 @@ void RendererOpenGL::SwapBuffers() {
     DrawScreens(render_window.GetFramebufferLayout(), false);
     render_window.SwapBuffers();
 #else
+#ifdef DOUBLE_SHOT_PRIVATE
+    const auto main_layout = DoubleShot::PcPresentationLayout(
+        render_window.GetFramebufferLayout(), DoubleShot::Connected);
+#else
     const auto& main_layout = render_window.GetFramebufferLayout();
+#endif
     RenderToMailbox(main_layout, render_window.mailbox, false);
 
 #ifdef ANDROID
@@ -137,9 +149,17 @@ void RendererOpenGL::SwapBuffers() {
         secondary_window->PollEvents();
     }
 #else
-    if (Settings::values.layout_option.GetValue() == Settings::LayoutOption::SeparateWindows) {
+    if (Settings::values.layout_option.GetValue() == Settings::LayoutOption::SeparateWindows
+#ifdef DOUBLE_SHOT_PRIVATE
+        && DoubleShot::ShowPcSecondaryWindow()
+#endif
+    ) {
         ASSERT(secondary_window);
         const auto& secondary_layout = secondary_window->GetFramebufferLayout();
+#ifdef DOUBLE_SHOT_PRIVATE
+        if (DoubleShot::PcHadRemote && secondary_layout.bottom_screen_enabled)
+            ++DoubleShot::PcRestoredFrames;
+#endif
         isSecondaryWindow = true;
         RenderToMailbox(secondary_layout, secondary_window->mailbox, false);
         secondary_window->PollEvents();
@@ -162,7 +182,7 @@ void RendererOpenGL::SwapBuffers() {
 }
 
 void RendererOpenGL::RenderScreenshot() {
-    if (settings.screenshot_requested.exchange(false)) {
+    if (settings.screenshot_requested) {
         // Draw this frame to the screenshot framebuffer
         screenshot_framebuffer.Create();
         GLuint old_read_fb = state.draw.read_framebuffer;
@@ -190,7 +210,9 @@ void RendererOpenGL::RenderScreenshot() {
         state.Apply();
         glDeleteRenderbuffers(1, &renderbuffer);
 
-        settings.screenshot_complete_callback(true);
+        auto completed = std::move(settings.screenshot_complete_callback);
+        settings.screenshot_requested = false;
+        completed(true);
     }
 }
 

@@ -3,6 +3,7 @@
 // Refer to the license.txt file included.
 
 #pragma once
+#include <span>
 
 #include <memory>
 #include <boost/serialization/binary_object.hpp>
@@ -44,6 +45,8 @@ public:
         bool IsTagActive();
 
         bool LoadAmiibo(const std::string& fullpath);
+        bool LoadAmiiboData(std::span<const u8> bytes,
+                            std::function<bool(std::span<const u8>)> writer = {});
 
         void RemoveAmiibo();
 

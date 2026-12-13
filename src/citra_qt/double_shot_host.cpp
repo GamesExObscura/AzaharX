@@ -191,7 +191,7 @@ public:
                 ip=manual;
             } else if (addresses.empty()) {
                 LOG_WARNING(Frontend,"Double Shot: no active private IPv4 address detected");
-                QMessageBox::warning(&owner,tr("Double Shot"),tr("No private LAN address was found. Connect the PC and Ally to the same network, then choose File > Double Shot > Host Double Shot."));
+                QMessageBox::warning(&owner,tr("Double Shot"),tr("No private LAN address was found. Connect the PC and handheld to the same network, then choose File > Double Shot > Set up/Pair GamePad."));
                 return;
             } else {
                 ip=addresses.front();
@@ -529,7 +529,7 @@ void InstallHost(QMenu& file,QMenu& tools,QWidget& owner,Core::System& system,
             }
         }catch(const std::exception& e){QMessageBox::warning(nullptr,QObject::tr("Double Shot"),QString::fromUtf8(e.what()));}
     };
-    auto* setup=menu->addAction(QObject::tr("Set up/Pair..."));
+    auto* setup=menu->addAction(QObject::tr("Set up/Pair GamePad..."));
     setup->setObjectName(QStringLiteral("DoubleShotSetup"));
     QObject::connect(setup,&QAction::triggered,control,[control,pair_gamepad]{
         const int mode=doubleshot::desktop::ChooseDevice(QApplication::activeWindow(),doubleshot::desktop::Enabled(1));
@@ -540,15 +540,6 @@ void InstallHost(QMenu& file,QMenu& tools,QWidget& owner,Core::System& system,
             control->Stop();doubleshot::desktop::SetMode(1,gamepad);control->Start({},true,!gamepad);
         }catch(const std::exception& e){QMessageBox::warning(nullptr,QObject::tr("Double Shot"),QString::fromUtf8(e.what()));}
     });
-    menu->addSeparator();
-    auto* start=menu->addAction(QObject::tr("Host Double Shot..."));
-    auto* details=menu->addAction(QObject::tr("Show connection details"));
-    auto* stop=menu->addAction(QObject::tr("Stop Double Shot"));
-    details->setEnabled(false);
-    stop->setEnabled(false);
-    QObject::connect(start,&QAction::triggered,control,[control]{if (!control->running) control->Start();});
-    QObject::connect(details,&QAction::triggered,control,[control]{control->ShowConnection();});
-    QObject::connect(stop,&QAction::triggered,control,[control]{control->Stop();});
     auto* timer=new QTimer(control);
     if(const auto diagnostic=qEnvironmentVariable("DOUBLE_SHOT_PRIVATE_UI_REPORT");!diagnostic.isEmpty()){
         auto* capture=new QTimer(control);
@@ -561,10 +552,7 @@ void InstallHost(QMenu& file,QMenu& tools,QWidget& owner,Core::System& system,
             QFile file(diagnostic);if(file.open(QIODevice::WriteOnly))file.write(text.toUtf8());
         });capture->start(500);
     }
-    QObject::connect(timer,&QTimer::timeout,control,[=]{
-        start->setEnabled(!control->running); stop->setEnabled(control->running);
-        details->setEnabled(control->running); control->Poll();
-    });
+    QObject::connect(timer,&QTimer::timeout,control,[control]{control->Poll();});
     timer->start(30);
     QObject::connect(QCoreApplication::instance(),&QCoreApplication::aboutToQuit,control,[]{doubleshot::desktop::UnregisterApplication(1);});
     if (const auto probe = qgetenv("DOUBLE_SHOT_LOOPBACK_CODE"); !probe.isEmpty()) {

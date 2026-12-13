@@ -310,6 +310,12 @@ endif()
 target_link_libraries(citra_qt PRIVATE Boost::boost nihstro-headers Qt6::Widgets Qt6::Multimedia Qt6::Concurrent)
 target_link_libraries(citra_qt PRIVATE ${PLATFORM_LIBRARIES} Threads::Threads)
 
+if (WIN32)
+    # Keep Qt's fullscreen classification in sync with its native border frame.
+    find_package(Qt6 REQUIRED COMPONENTS GuiPrivate)
+    target_link_libraries(citra_qt PRIVATE Qt6::GuiPrivate)
+endif()
+
 if (MINGW)
     target_link_libraries(citra_qt PRIVATE dwmapi)
 endif()

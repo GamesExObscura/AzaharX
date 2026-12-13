@@ -10,6 +10,7 @@
 #include <QWindow>
 #include "citra_qt/bootmanager.h"
 #include "citra_qt/citra_qt.h"
+#include "citra_qt/private_fullscreen_composition.h"
 #include "citra_qt/util/util.h"
 #include "common/color.h"
 #include "common/microprofile.h"
@@ -261,7 +262,10 @@ class DummyContext : public Frontend::GraphicsContext {};
 
 class RenderWidget : public QWidget {
 public:
-    RenderWidget(GRenderWindow* parent) : QWidget(parent) {
+    RenderWidget(GRenderWindow* parent)
+        : QWidget(parent->findChild<QWidget*>(QStringLiteral("AzaharPresentationViewport"),
+                                             Qt::FindDirectChildrenOnly)) {
+        setObjectName(QStringLiteral("AzaharPresentationSurface"));
         setMouseTracking(true);
         update();
     }
@@ -293,6 +297,17 @@ public:
         if (!system.IsPoweredOn()) {
             return;
         }
+        // Qt's documented Windows/OpenGL fullscreen composition workaround
+        // must be in place before SwapBuffers, not just when a menu is shown.
+        const auto composition = DoubleShot::EnsureFullscreenComposition(window(), true);
+        if (composition.applied || (composition.failed && !composition_failure_reported)) {
+            LOG_INFO(Frontend, "Fullscreen composition: before OpenGL present WS_BORDER={} qt_border={} frame={} client={}x{} insets={},{},{},{} before={:08x} after={:08x} error={}",
+                     !composition.failed, composition.qt_border, composition.frame_refreshed,
+                     composition.client_width, composition.client_height, composition.inset_left,
+                     composition.inset_top, composition.inset_right, composition.inset_bottom,
+                     composition.before, composition.after, composition.error);
+            composition_failure_reported = composition.failed;
+        }
         context->MakeCurrent();
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
         system.GPU().Renderer().TryPresent(100, is_secondary);
@@ -313,6 +328,7 @@ private:
     std::unique_ptr<Frontend::GraphicsContext> context{};
     Core::System& system;
     bool is_secondary;
+    bool composition_failure_reported{};
 };
 #endif
 
@@ -447,6 +463,18 @@ GRenderWindow::GRenderWindow(QWidget* parent_, EmuThread* emu_thread_, Core::Sys
     auto layout = new QHBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     setLayout(layout);
+
+    // Keep a permanent clipping parent between the drawable and any fullscreen
+    // menu. It is created before the graphics surface, so toggling the menu
+    // never reparents that surface or replaces its native/context handle.
+    auto* viewport = new QWidget(this);
+    viewport->setObjectName(QStringLiteral("AzaharPresentationViewport"));
+    viewport->setAttribute(Qt::WA_NativeWindow);
+    viewport->setFocusPolicy(Qt::NoFocus);
+    viewport->setMouseTracking(true);
+    auto* presentation = new QHBoxLayout(viewport);
+    presentation->setContentsMargins(0, 0, 0, 0);
+    layout->addWidget(viewport);
 
     this->setMouseTracking(true);
     strict_context_required = QGuiApplication::platformName() == QStringLiteral("wayland") ||
@@ -691,7 +719,7 @@ bool GRenderWindow::InitRenderTarget() {
 
     child_widget->resize(Core::kScreenTopWidth, Core::kScreenTopHeight + Core::kScreenBottomHeight);
 
-    layout()->addWidget(child_widget);
+    child_widget->parentWidget()->layout()->addWidget(child_widget);
     // Reset minimum required size to avoid resizing issues on the main window after restarting.
     setMinimumSize(1, 1);
 
@@ -705,7 +733,7 @@ bool GRenderWindow::InitRenderTarget() {
 
 void GRenderWindow::ReleaseRenderTarget() {
     if (child_widget) {
-        layout()->removeWidget(child_widget);
+        child_widget->parentWidget()->layout()->removeWidget(child_widget);
         child_widget->deleteLater();
         child_widget = nullptr;
     }

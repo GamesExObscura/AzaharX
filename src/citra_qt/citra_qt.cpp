@@ -2992,11 +2992,19 @@ void GMainWindow::ToggleSecondaryFullscreen() {
         WindowCornerManager::instance().blockRoundedCorners(secondary_window, false);
 #endif
         secondary_window->showNormal();
+        DoubleShot::ClearFullscreenComposition(secondary_window);
     } else {
 #ifdef NEEDS_ROUND_CORNERS_FIX
         WindowCornerManager::instance().blockRoundedCorners(secondary_window, true);
 #endif
         secondary_window->showFullScreen();
+        const auto composition = DoubleShot::EnsureFullscreenComposition(secondary_window);
+        if (composition.applied || composition.failed)
+            LOG_INFO(Frontend, "Fullscreen composition: secondary WS_BORDER={} qt_border={} frame={} client={}x{} insets={},{},{},{} before={:08x} after={:08x} error={}",
+                     !composition.failed, composition.qt_border, composition.frame_refreshed,
+                     composition.client_width, composition.client_height, composition.inset_left,
+                     composition.inset_top, composition.inset_right, composition.inset_bottom,
+                     composition.before, composition.after, composition.error);
     }
 }
 
@@ -3009,12 +3017,26 @@ void GMainWindow::ShowFullscreen() {
         WindowCornerManager::instance().blockRoundedCorners(this, true);
 #endif
         showFullScreen();
+        const auto composition = DoubleShot::EnsureFullscreenComposition(this);
+        if (composition.applied || composition.failed)
+            LOG_INFO(Frontend, "Fullscreen composition: main WS_BORDER={} qt_border={} frame={} client={}x{} insets={},{},{},{} before={:08x} after={:08x} error={}",
+                     !composition.failed, composition.qt_border, composition.frame_refreshed,
+                     composition.client_width, composition.client_height, composition.inset_left,
+                     composition.inset_top, composition.inset_right, composition.inset_bottom,
+                     composition.before, composition.after, composition.error);
     } else {
         UISettings::values.renderwindow_geometry = render_window->saveGeometry();
 #ifdef NEEDS_ROUND_CORNERS_FIX
         WindowCornerManager::instance().blockRoundedCorners(render_window, true);
 #endif
         render_window->showFullScreen();
+        const auto composition = DoubleShot::EnsureFullscreenComposition(render_window);
+        if (composition.applied || composition.failed)
+            LOG_INFO(Frontend, "Fullscreen composition: render WS_BORDER={} qt_border={} frame={} client={}x{} insets={},{},{},{} before={:08x} after={:08x} error={}",
+                     !composition.failed, composition.qt_border, composition.frame_refreshed,
+                     composition.client_width, composition.client_height, composition.inset_left,
+                     composition.inset_top, composition.inset_right, composition.inset_bottom,
+                     composition.before, composition.after, composition.error);
     }
 }
 
@@ -3027,12 +3049,14 @@ void GMainWindow::HideFullscreen() {
 #endif
         showNormal();
         restoreGeometry(UISettings::values.geometry);
+        DoubleShot::ClearFullscreenComposition(this);
     } else {
 #ifdef NEEDS_ROUND_CORNERS_FIX
         WindowCornerManager::instance().blockRoundedCorners(render_window, false);
 #endif
         render_window->showNormal();
         render_window->restoreGeometry(UISettings::values.renderwindow_geometry);
+        DoubleShot::ClearFullscreenComposition(render_window);
     }
 }
 

@@ -6,8 +6,13 @@ LANGUAGE 9, 1
 101 ICON "DoubleShot.ico"
 
 1 VERSIONINFO
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+ FILEVERSION 1,0,0,0
+ PRODUCTVERSION 1,0,0,0
+#else
  FILEVERSION 0,1,0,0
  PRODUCTVERSION 0,1,0,0
+#endif
  FILEOS VOS_NT_WINDOWS32
  FILETYPE VFT_APP
 BEGIN
@@ -15,8 +20,13 @@ BEGIN
     BEGIN
         BLOCK "040904E4"
         BEGIN
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+            VALUE "FileDescription", "DoubleShot GamePad Edition\0"
+            VALUE "ProductName", "DoubleShot GamePad Edition\0"
+#else
             VALUE "FileDescription", "Double Shot\0"
             VALUE "ProductName", "Double Shot\0"
+#endif
             VALUE "OriginalFilename", "Double Shot.exe\0"
         END
     END

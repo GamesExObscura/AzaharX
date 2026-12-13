@@ -14,19 +14,23 @@
 #include <stdexcept>
 #include <thread>
 #include <QAction>
+#include <QApplication>
 #include <QFile>
-#include <QInputDialog>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
 #include <QSaveFile>
 #include <QTimer>
 #include "AllyLan.h"
+#include "PrivateGamePadHost.h"
+#include "GamePadDeviceChoiceQt.h"
 #include "AllyControls.h"
 #include "LinkInputState.h"
 #include "LinkAmiibo.h"
+#include "LinkNfcWrite.h"
 #include "LinkSkylanderTest.h"
 #include "LinkMic.h"
+#include "LinkNfcDemand.h"
 #include "common/double_shot.h"
 #include "common/double_shot_layout.h"
 #include "common/file_util.h"
@@ -164,35 +168,34 @@ public:
         : QObject(&owner_),owner(owner_),system(system_),presentation_changed(std::move(changed)) {}
     ~Controller() override { Stop(false); }
     void Stop(bool notify = true) {
+        gamepad::link_nfc::HostDemand.Stop();
         worker.request_stop();
         if (worker.joinable()) worker.join();
         running=false;
+        doubleshot::desktop::Withdraw(1);
         smoke_camera.reset();
         Reset();
         if (notify) UpdatePresentation();
         LOG_INFO(Frontend, "Double Shot: PC presentation remote_top_only={} restored_bottom={}",
                  PcRemoteFrames.load(), PcRestoredFrames.load());
     }
-    void Start(const QByteArray& loopback_code = {}, bool from_launcher = false,
+    void Start(const QByteArray& loopback_code = {}, bool /*from_launcher*/ = false,
                bool show_connection = true) {
         if (running) return;
-        bool ok=true;
         const bool loopback_test = !loopback_code.isEmpty();
         auto ip=QStringLiteral("127.0.0.1");
-        if (!loopback_test) {
+        if(!loopback_test&&doubleshot::desktop::Enabled(1))ip=QString::fromLatin1(doubleshot::desktop::Addresses[1]);
+        if (!loopback_test&&!doubleshot::desktop::Enabled(1)) {
             const auto addresses=LanAddresses();
             if (const auto manual=qEnvironmentVariable("DOUBLE_SHOT_BIND").trimmed();!manual.isEmpty()) {
                 ip=manual;
             } else if (addresses.empty()) {
                 LOG_WARNING(Frontend,"Double Shot: no active private IPv4 address detected");
-                QMessageBox::warning(&owner,tr("Double Shot"),tr("No private LAN address was found. Connect the PC and Ally to the same network, then choose Tools > Double Shot > Host Double Shot."));
+                QMessageBox::warning(&owner,tr("Double Shot"),tr("No private LAN address was found. Connect the PC and Ally to the same network, then choose File > Double Shot > Host Double Shot."));
                 return;
-            } else if (from_launcher && addresses.size()==1) {
-                ip=addresses.front();
             } else {
-                ip=QInputDialog::getItem(&owner,tr("Double Shot"),tr("PC address for the Ally to connect to:"),addresses,0,false,&ok);
+                ip=addresses.front();
             }
-            if (!ok) return;
         }
         try {
             const auto key=loopback_test?wire::ParseKey(loopback_code.toStdString()):LoadOrCreateKey();
@@ -271,7 +274,10 @@ public:
                 address=ip;
                 code=direct_code;
                 LOG_INFO(Frontend,"Double Shot: direct hexadecimal code round-trip verified; saved host key unchanged");
-                if (show_connection) ShowConnection();
+                if(doubleshot::desktop::Enabled(1)){
+                    doubleshot::desktop::RegisterApplication(1);doubleshot::desktop::Publish(1,direct_code.toStdString());
+                    if(!doubleshot::desktop::OpenReceiver(show_connection))throw std::runtime_error("Private Double Shot folder is missing beside the emulator folders");
+                }else if (show_connection) ShowConnection();
             }
         } catch (const std::exception& error) {
             Stop();
@@ -285,8 +291,9 @@ public:
     }
     void ShowConnection() {
         if (!running || code.isEmpty()) return;
+        if(doubleshot::desktop::Enabled(1)){doubleshot::desktop::OpenReceiver(true);return;}
         auto* details=new QMessageBox(QMessageBox::Information,tr("Double Shot for AzaharX"),
-            tr("On the Ally, select AzaharX in Double Shot Connection and enter:\n\nHost IP: %1\nCode: %2\n\nThis 32-character code is case-insensitive and stays the same after restarting. No import is needed. Use the same private LAN.")
+            tr("Host IP: %1\nCode: %2")
                 .arg(address,code),QMessageBox::Ok,&owner);
         details->setObjectName(QStringLiteral("DoubleShotConnectionDetails"));
         if (qEnvironmentVariableIsSet("DOUBLE_SHOT_STARTUP_UI_CHECK"))
@@ -297,6 +304,14 @@ public:
     }
     void Poll() {
         UpdatePresentation();
+        if(!running||!doubleshot::desktop::Enabled(1)||!system.IsPoweredOn())gamepad::link_nfc::HostDemand.Stop();
+        else {
+            std::unique_lock lock(system.Kernel().GetHLELock(),std::try_to_lock);
+            // An unavailable lock is not evidence that a scan stopped.
+            if(lock){auto service=system.ServiceManager().GetService<Service::NFC::Module::Interface>("nfc:u");
+                if(service&&service->IsSearchingForAmiibos())gamepad::link_nfc::HostDemand.Start();
+                else gamepad::link_nfc::HostDemand.Stop();}
+        }
         if (smoke_camera && remote_camera::FramesReceived) {
             const auto image = smoke_camera->ReceiveFrame();
             if (std::ranges::any_of(image, [](u16 pixel) { return pixel != 0; })) {
@@ -331,6 +346,12 @@ private:
     nfc::Result Place(nfc::Inbox::Request& r) {
         using enum nfc::Result;
         std::function<bool(std::span<const u8>)> writer;
+        if(r.family==nfc::Family::Amiibo){
+            if(r.physical_generation){
+                if(const auto token=gamepad::link_nfc_write::HostMailbox.Mount(r.physical_generation,r.tag))
+                    writer=[token](std::span<const u8> bytes){return gamepad::link_nfc_write::Save(token,bytes);};
+            }else gamepad::link_nfc_write::HostMailbox.Unmount();
+        }
         if (r.id) {
             if (!nfc::HostInbox.Arm(r)) return NotReady;
             writer=[ticket=r.ticket,family=r.family,slot=r.slot](std::span<const u8> bytes) {
@@ -341,6 +362,7 @@ private:
             };
         }
         if (r.family==nfc::Family::Amiibo) {
+            if(r.physical_generation&&!gamepad::link_nfc::HostDemand.Matches(r.physical_generation))return NotReady;
             auto service=system.ServiceManager().GetService<Service::NFC::Module::Interface>("nfc:u");
             if (!service || !service->IsSearchingForAmiibos()) return NotReady;
             if (std::ranges::all_of(r.tag,[](auto b){return b==0;})) return Invalid;
@@ -495,12 +517,30 @@ void InstallHost(QMenu& file,QMenu& tools,QWidget& owner,Core::System& system,
                  std::function<void()> presentation_changed) {
     InstallProfile();
     InstallCameraRouting();
-    auto* menu=tools.addMenu(QObject::tr("Double Shot"));
+    auto* menu=file.addMenu(QObject::tr("Double Shot"));
+    menu->setObjectName(QStringLiteral("DoubleShotMenu"));
     auto* control=new Controller(owner,system,std::move(presentation_changed));
-    auto* setup=file.addAction(QObject::tr("Set up Double Shot..."));
-    QObject::connect(setup,&QAction::triggered,control,[control]{
-        if (control->running) control->ShowConnection(); else control->Start({},true);
+    const auto pair_gamepad=[control]{
+        try{
+            if(!doubleshot::desktop::Enabled(1)||!control->running){
+                control->Stop();doubleshot::desktop::SetMode(1,true);control->Start({},true,true);
+            }else if(!doubleshot::desktop::OpenReceiver(true)){
+                throw std::runtime_error("DoubleShot GamePad Edition was not found. Place its release folder beside the emulator folder, or run its firmware installer once.");
+            }
+        }catch(const std::exception& e){QMessageBox::warning(nullptr,QObject::tr("Double Shot"),QString::fromUtf8(e.what()));}
+    };
+    auto* setup=menu->addAction(QObject::tr("Set up/Pair..."));
+    setup->setObjectName(QStringLiteral("DoubleShotSetup"));
+    QObject::connect(setup,&QAction::triggered,control,[control,pair_gamepad]{
+        const int mode=doubleshot::desktop::ChooseDevice(QApplication::activeWindow(),doubleshot::desktop::Enabled(1));
+        if(mode<0)return;
+        try{
+            const bool gamepad=mode==1;
+            if(gamepad){pair_gamepad();return;}
+            control->Stop();doubleshot::desktop::SetMode(1,gamepad);control->Start({},true,!gamepad);
+        }catch(const std::exception& e){QMessageBox::warning(nullptr,QObject::tr("Double Shot"),QString::fromUtf8(e.what()));}
     });
+    menu->addSeparator();
     auto* start=menu->addAction(QObject::tr("Host Double Shot..."));
     auto* details=menu->addAction(QObject::tr("Show connection details"));
     auto* stop=menu->addAction(QObject::tr("Stop Double Shot"));
@@ -510,11 +550,23 @@ void InstallHost(QMenu& file,QMenu& tools,QWidget& owner,Core::System& system,
     QObject::connect(details,&QAction::triggered,control,[control]{control->ShowConnection();});
     QObject::connect(stop,&QAction::triggered,control,[control]{control->Stop();});
     auto* timer=new QTimer(control);
+    if(const auto diagnostic=qEnvironmentVariable("DOUBLE_SHOT_PRIVATE_UI_REPORT");!diagnostic.isEmpty()){
+        auto* capture=new QTimer(control);
+        QObject::connect(capture,&QTimer::timeout,control,[diagnostic]{
+            QString text;
+            for(auto* widget:QApplication::topLevelWidgets()){
+                if(auto* message=qobject_cast<QMessageBox*>(widget))
+                    text+=message->windowTitle()+QStringLiteral("\n")+message->text()+QStringLiteral("\n")+message->informativeText()+QStringLiteral("\n");
+            }
+            QFile file(diagnostic);if(file.open(QIODevice::WriteOnly))file.write(text.toUtf8());
+        });capture->start(500);
+    }
     QObject::connect(timer,&QTimer::timeout,control,[=]{
         start->setEnabled(!control->running); stop->setEnabled(control->running);
         details->setEnabled(control->running); control->Poll();
     });
     timer->start(30);
+    QObject::connect(QCoreApplication::instance(),&QCoreApplication::aboutToQuit,control,[]{doubleshot::desktop::UnregisterApplication(1);});
     if (const auto probe = qgetenv("DOUBLE_SHOT_LOOPBACK_CODE"); !probe.isEmpty()) {
         for (std::size_t i = 0; i < Settings::values.input_profiles.size(); ++i) {
             if (Settings::values.input_profiles[i].name == AllyProfileName) {
@@ -523,7 +575,7 @@ void InstallHost(QMenu& file,QMenu& tools,QWidget& owner,Core::System& system,
             }
         }
         QTimer::singleShot(0, control, [control, probe] { control->Start(probe); });
-    } else if (qEnvironmentVariableIntValue("DOUBLE_SHOT_AUTO_HOST")==1) {
+    } else if (qEnvironmentVariableIntValue("DOUBLE_SHOT_AUTO_HOST")==1 || doubleshot::desktop::Enabled(1)) {
         QTimer::singleShot(0,control,[control]{control->Start({},true,false);});
         const auto check=qEnvironmentVariable("DOUBLE_SHOT_STARTUP_UI_CHECK");
         if (!check.isEmpty() && qEnvironmentVariableIntValue("DOUBLE_SHOT_TEST_EXIT_MS")>=2000) {

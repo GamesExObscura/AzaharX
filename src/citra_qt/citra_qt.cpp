@@ -83,6 +83,7 @@
 #include "citra_qt/private_system_check.h"
 #include "citra_qt/home_catalog_manager.h"
 #endif
+#include "citra_qt/private_fullscreen_menu.h"
 #include "citra_qt/loading_screen.h"
 #include "citra_qt/movie/movie_play_dialog.h"
 #include "citra_qt/movie/movie_record_dialog.h"
@@ -572,11 +573,11 @@ GMainWindow::GMainWindow(Core::System& system_)
     mouse_hide_timer.setInterval(default_mouse_timeout);
     connect(&mouse_hide_timer, &QTimer::timeout, this, &GMainWindow::HideMouseCursor);
     connect(ui->menubar, &QMenuBar::hovered, this, &GMainWindow::OnMouseActivity);
-#ifdef DOUBLE_SHOT_PRIVATE
+    new DoubleShot::FullscreenMenu(this, render_window, secondary_window, ui->menubar,
+        [](const char* event, const char* window) { LOG_INFO(Frontend, "Fullscreen menu: {} window={}", event, window); });
     auto* hover_timer = new QTimer(this);
     connect(hover_timer, &QTimer::timeout, this, &GMainWindow::UpdateHoverMenu);
     hover_timer->start(50);
-#endif
 
 #ifdef ENABLE_OPENGL
     gl_renderer = GetOpenGLRenderer();
@@ -4118,35 +4119,11 @@ void GMainWindow::OnMouseActivity() {
     ShowMouseCursor();
 }
 
-#ifdef DOUBLE_SHOT_PRIVATE
 void GMainWindow::UpdateHoverMenu() {
-    QWidget* target = ui->action_Single_Window_Mode->isChecked()
-                          ? static_cast<QWidget*>(this) : static_cast<QWidget*>(render_window);
-    if (!target->isFullScreen() || !emulation_running) {
-        if (hover_menubar) hover_menubar->hide();
-        return;
-    }
-    if (!hover_menubar) {
-        hover_menubar = new QMenuBar(target);
-        connect(hover_menubar, &QObject::destroyed, this, [this] { hover_menubar = nullptr; });
-        connect(hover_menubar, &QMenuBar::hovered, this, &GMainWindow::OnMouseActivity);
-        hover_menubar->addActions(ui->menubar->actions());
-    } else if (hover_menubar->parentWidget() != target) {
-        hover_menubar->setParent(target);
-    }
-    hover_menubar->setGeometry(0, 0, target->width(), hover_menubar->sizeHint().height());
-    const auto point = target->mapFromGlobal(QCursor::pos());
-    const bool over_bar = point.x() >= 0 && point.x() < target->width() &&
-                          point.y() >= 0 && point.y() < hover_menubar->height() + 4;
-    if ((target->isActiveWindow() && over_bar) || QApplication::activePopupWidget()) {
-        ShowMouseCursor();
-        hover_menubar->show();
-        hover_menubar->raise();
-    } else {
-        hover_menubar->hide();
-    }
+    auto* controller = findChild<QObject*>(QStringLiteral("DoubleShotFullscreenMenu-20261209.23"),
+                                           Qt::FindDirectChildrenOnly);
+    if (controller) static_cast<DoubleShot::FullscreenMenu*>(controller)->Update(emulation_running);
 }
-#endif
 
 void GMainWindow::mouseMoveEvent([[maybe_unused]] QMouseEvent* event) {
     OnMouseActivity();
@@ -4862,7 +4839,7 @@ int LaunchQtFrontend(int argc, char* argv[]) {
     QObject::connect(&app, &QGuiApplication::applicationStateChanged, &main_window,
                      &GMainWindow::OnAppFocusStateChanged);
 
-    // Process any pending events before executing the app (prevents freeze-on–boot on macOS)
+    // Process any pending events before executing the app (prevents freeze-onâ€“boot on macOS)
     app.processEvents();
 
     int result = app.exec();

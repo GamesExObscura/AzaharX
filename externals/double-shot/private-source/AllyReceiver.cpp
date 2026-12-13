@@ -36,6 +36,28 @@
 #include "AllyCameraCapture.h"
 #endif
 #include "AllyOptions.h"
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+#include "PhysicalSetup.h"
+#include "PrivateGamePadHost.h"
+#include "GamePadMenu.h"
+#include "CapturePolicy.h"
+#include "NfcDemandPolicy.h"
+#include "GamePadShortcut.h"
+#include "PrivateBuild.h"
+#include "GamePadPairing.h"
+#include "PhysicalNeutral.h"
+#include "PhysicalMotion.h"
+#include "DeviceTiming.h"
+#include "PhysicalHostLifetime.h"
+#include "DeviceCanvas.h"
+#include "LocalFrames.h"
+#include "GamePadCameraDecoder.h"
+#endif
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+#include "GamePadClient.h"
+#include "AccessoryWire.h"
+#include "PhysicalNfcPolicy.h"
+#endif
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -76,7 +98,11 @@ constexpr auto QuickMenuTitle=L"Double Shot quick menu";
 constexpr auto ExitLabel=L"Exit Double Shot";
 constexpr auto ProfileTitle=L"Double Shot";
 #ifdef CEMUX_ALLY_CLEAN_MIC
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+constexpr auto AppDataFolder=L"Double Shot GamePad Private";
+#else
 constexpr auto AppDataFolder=L"Double Shot Mic Test";
+#endif
 #else
 constexpr auto AppDataFolder=L"Double Shot";
 #endif
@@ -98,7 +124,7 @@ constexpr UINT PairingNeedsAttention=WM_APP+5;
 enum : UINT { ShowControls=101, ResetBindings, ToggleMotion, ToggleRumble, PulseRumble, CheckDevices,
     ShowConnection, ConnectHost, ForgetHost, NextController, AddressField, CodeField, ControllerChoice, SwapFaceButtons,
     ToggleHome, PulseHome, FitWindow, ToggleMic, SetNfcPaths, ToggleCamera, SwapXY, ImportPairing,
-    RumbleStrength };
+    RumbleStrength, PhysicalGamePad };
 constexpr UINT FirstHostTab=600;
 constexpr std::array NfcNames{L"amiibo",L"Skylanders",L"Disney Infinity",L"LEGO Dimensions"};
 constexpr std::array NfcPathFiles{L"Amiibo-Folder.txt",L"Skylanders-Folder.txt",L"Infinity-Folder.txt",L"Dimensions-Folder.txt"};
@@ -308,20 +334,48 @@ struct Decoder {
 struct Audio {
     struct Slot { WAVEHDR header{}; std::array<std::uint8_t,a::PcmBytes> bytes{}; bool busy{}; };
     HWAVEOUT device{};
-    std::array<Slot,6> slots{};
-    unsigned written{},dropped{};
-    Audio() {
+    std::array<Slot,12> slots{};
+    unsigned written{},dropped{},underruns{},prerolls{},max_queued{};
+    bool buffered{},playing{};
+    explicit Audio(bool smooth=false,bool enabled=true) : buffered(smooth) {
+        if(!enabled)return;
         WAVEFORMATEX format{WAVE_FORMAT_PCM,2,48000,192000,4,16,0};
         if (waveOutOpen(&device,WAVE_MAPPER,&format,0,0,CALLBACK_NULL)!=MMSYSERR_NOERROR)
             throw std::runtime_error("Could not open the default Windows audio output");
+        if (buffered) {
+            const auto result=waveOutPause(device);
+            if (result==MMSYSERR_NOTSUPPORTED) buffered=false;
+            else if (result!=MMSYSERR_NOERROR) {
+                waveOutClose(device);device=nullptr;
+                throw std::runtime_error("Could not prime streamed audio");
+            }
+        }
     }
     ~Audio() {
+        if(!device)return;
         waveOutReset(device);
         for (auto& s:slots) if (s.busy) waveOutUnprepareHeader(device,&s.header,sizeof(s.header));
         waveOutClose(device);
     }
     void Write(std::span<const std::uint8_t> pcm) {
-        for (auto& s:slots) {
+        if (pcm.size()!=a::PcmBytes) throw std::runtime_error("Invalid streamed audio packet size");
+        if (!device) return;
+        unsigned queued=0;
+        if (buffered) {
+            for (auto& s:slots) {
+                if (s.busy && (s.header.dwFlags&WHDR_DONE) &&
+                    waveOutUnprepareHeader(device,&s.header,sizeof(s.header))==MMSYSERR_NOERROR) s.busy=false;
+                queued+=s.busy;
+            }
+            if (playing && !queued) {
+                if (waveOutPause(device)!=MMSYSERR_NOERROR) throw std::runtime_error("Could not re-prime streamed audio");
+                playing=false;++underruns;
+            }
+        }
+        // Keep CemuX's six-slot immediate playback; prime only the 3DS/DS PC path.
+        const unsigned limit=buffered?slots.size():6;
+        for (unsigned i=0;i<limit;++i) {
+            auto& s=slots[i];
             if (s.busy) {
                 if (waveOutUnprepareHeader(device,&s.header,sizeof(s.header))!=MMSYSERR_NOERROR) continue;
                 s.busy=false;
@@ -335,7 +389,15 @@ struct Audio {
             s.busy=true;
             if (waveOutWrite(device,&s.header,sizeof(s.header))!=MMSYSERR_NOERROR)
                 throw std::runtime_error("Could not play GamePad audio");
-            ++written; return;
+            ++written;
+            if (buffered) {
+                max_queued=std::max(max_queued,queued+1);
+                if (!playing && queued+1>=3) {
+                    if (waveOutRestart(device)!=MMSYSERR_NOERROR) throw std::runtime_error("Could not start buffered audio");
+                    playing=true;++prerolls;
+                }
+            }
+            return;
         }
         ++dropped;
     }
@@ -369,6 +431,28 @@ struct PairingRecord {
 };
 bool LanAddress(const std::string& ip);
 struct View {
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+    doubleshot::device::Client output;
+    std::atomic_bool blue_mode{},blue_open{};
+    std::atomic_bool native_passthrough{};
+    unsigned blue_page{};int blue_selected=-1;std::uint64_t blue_poll{};
+    bool blue_autoresume{},blue_latched{};
+    HWND pair_dialog{};
+    doubleshot::device::PhysicalHostLifetime blue_lifetime;
+    doubleshot::device::GamePadShortcut shortcuts;
+    doubleshot::device::PhysicalNeutral physical_neutral;
+    unsigned physical_buttons{},physical_home_presses{},physical_menu_holds{},physical_native_home{},physical_motion_samples{};
+    std::atomic_uint automatic_capture_mask{};
+    std::atomic_uint capture_demand_updates{};
+    bool blue_fixture{},blue_retried{},blue_usb_paused{};unsigned blue_auth_count{};
+    std::uint64_t blue_test_started{};std::filesystem::path blue_test_report;
+    std::array<std::optional<doubleshot::desktop::Endpoint>,3> blue_hosts;
+    std::optional<doubleshot::desktop::Endpoint> blue_endpoint;
+    bool physical_rumble_page{};
+    POINT physical_last_touch{};
+    doubleshot::setup::Editor physical_editor;
+    bool physical_setup_contact{},physical_code_reveal{},physical_forget_confirm{};
+#endif
     HWND window{};
     HWND address_field{},code_field{},connect_button{},forget_button{},setup_button{},controls_button{},rumble_button{};
     HWND controller_choice{},swap_buttons{},home_button{};
@@ -378,6 +462,7 @@ struct View {
     std::atomic_bool stop{},active{},painting{},panel{},setup{true},motion_enabled{true},rumble_enabled{true},linked{};
     std::atomic_bool show_home{},mic_enabled{};
     std::atomic_bool azahar{};
+    std::atomic_bool melonds{};
 #ifdef CEMUX_ALLY_CAMERA
     std::atomic_bool camera_enabled{};
     std::atomic_int camera_state{};
@@ -391,6 +476,8 @@ struct View {
     std::atomic_uint64_t pulse_until{},rumble_until{};
     std::mutex mutex;
     std::shared_ptr<const std::vector<std::uint32_t>> pixels;
+    std::shared_ptr<const std::vector<std::uint8_t>> native_yuv;
+    std::uint64_t native_yuv_stamp{},native_yuv_generation{},published_yuv_stamp{};
     std::wstring status=L"Waiting for the CemuX host...";
     std::wstring device_name=L"No controller detected";
     Canvas canvas;
@@ -398,12 +485,13 @@ struct View {
     ctl::Bindings raw_bindings=ctl::RawDefault;
     ctl::Bindings azahar_bindings=ctl::Default;
     ctl::Bindings azahar_raw_bindings=ctl::RawDefault;
+    ctl::Bindings melonds_bindings=ctl::Default,melonds_raw_bindings=ctl::RawDefault;
     ctl::Motion motion;
     std::uint64_t sampled{};
     std::filesystem::path preferences,pairing,legacy_pairing,controller_preferences;
     std::string ip,code;
-    std::array<PairingRecord,2> saved_hosts;
-    std::array<std::optional<PairingRecord>,2> host_drafts;
+    std::array<PairingRecord,3> saved_hosts;
+    std::array<std::optional<PairingRecord>,3> host_drafts;
     std::array<HWND,3> host_tabs{};
     HWND import_pairing_button{};
     unsigned host_tab{};
@@ -415,6 +503,12 @@ struct View {
     a::Bytes amiibo_to_send;
     std::filesystem::path amiibo_write_path;
     std::atomic_uint figure_write_caps{};
+    unsigned SkySlotCount() const {
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        if(blue_mode&&!melonds)return nfc::MaxSlots;
+#endif
+        return (figure_write_caps&nfc::Skylanders16)?nfc::MaxSlots:1;
+    }
     struct SkyMount { std::filesystem::path path; a::Bytes bytes; };
     std::array<SkyMount,nfc::MaxSlots> sky_mounts;
     std::array<SkyMount,7> dimensions_mounts;
@@ -427,6 +521,8 @@ struct View {
     int dimensions_moving=-1;
     bool sky_slots_open{};
     bool amiibo_open{},nfc_categories{},nfc_paths{};
+    std::array<std::filesystem::path,4> nfc_browser_dirs;
+    std::vector<unsigned char> amiibo_kinds; // 0 file, 1 folder, 2 parent.
     std::size_t amiibo_start{};
     POINT amiibo_press{};
     int amiibo_row=-1;
@@ -456,7 +552,7 @@ struct View {
     }
     bool EditsAzaharBindings() const {
 #ifdef DOUBLE_SHOT_AZAHAR
-        return azahar || (!linked && host_tab==1);
+        return azahar || (!linked && (host_tab==1 || host_tab==2));
 #else
         return false;
 #endif
@@ -502,12 +598,18 @@ struct View {
         if(!saved) Status(L"Options changed for this run, but could not be saved.");
         return saved;
     }
-    bool CanEditBindings() const { return !HostProfile || EditsAzaharBindings(); }
+    bool CanEditBindings() const { return true; }
     ctl::Bindings& Bindings(bool raw,bool for_azahar) {
+        if (for_azahar && (melonds || (!linked && host_tab==2)))
+            return raw?melonds_raw_bindings:melonds_bindings;
         return for_azahar?(raw?azahar_raw_bindings:azahar_bindings):(raw?raw_bindings:bindings);
     }
     std::filesystem::path BindingsPath(bool raw,bool for_azahar) const {
         if (preferences.empty()) return {};
+        if (HostProfile && !for_azahar)
+            return preferences.parent_path()/(raw?L"Double-Shot-CemuX-raw-controls.txt":L"Double-Shot-CemuX-controls.txt");
+        if (for_azahar && (melonds || (!linked && host_tab==2)))
+            return preferences.parent_path()/(raw?L"Double-Shot-melonDSX-raw-controls.txt":L"Double-Shot-melonDSX-controls.txt");
         if (for_azahar) return preferences.parent_path()/
             (raw?L"Double-Shot-AzaharX-raw-controls.txt":L"Double-Shot-AzaharX-controls.txt");
         if (!raw) return preferences;
@@ -548,11 +650,11 @@ struct View {
         std::string path;
         if (std::getline(file,path) && path.size()<1024) device->SetPreferredPath(std::move(path));
     }
-    static std::filesystem::path PairingFor(const std::filesystem::path& base,bool is_azahar) {
-        return base.parent_path()/(is_azahar?L"Double-Shot-AzaharX-pairing.bin":
+    static std::filesystem::path PairingFor(const std::filesystem::path& base,unsigned is_azahar) {
+        return base.parent_path()/(is_azahar==2?L"Double-Shot-melonDSX-pairing.bin":is_azahar?L"Double-Shot-AzaharX-pairing.bin":
                                                L"Double-Shot-CemuX-pairing.bin");
     }
-    std::filesystem::path PairingFor(bool is_azahar) const { return PairingFor(pairing,is_azahar); }
+    std::filesystem::path PairingFor(unsigned is_azahar) const { return PairingFor(pairing,is_azahar); }
     bool WritePairing(const std::filesystem::path& target, const PairingRecord& data) {
         const auto plain=data.ip+"\n"+data.code;
         DATA_BLOB input{static_cast<DWORD>(plain.size()),reinterpret_cast<BYTE*>(const_cast<char*>(plain.data()))},output{};
@@ -564,12 +666,12 @@ struct View {
         file.close();
         return file && MoveFileExW(temp.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
     }
-    void SavePairing(bool is_azahar) {
+    void SavePairing(unsigned is_azahar) {
         PairingRecord current;
         {
             std::lock_guard guard(mutex);
 #ifdef DOUBLE_SHOT_AZAHAR
-            current=saved_hosts[is_azahar?1:0];
+            current=saved_hosts[is_azahar];
 #else
             current={ip,code};
 #endif
@@ -580,7 +682,7 @@ struct View {
             Status(L"Connected, but the pairing could not be saved.");
         if (!setup) {
 #ifdef DOUBLE_SHOT_AZAHAR
-            { std::lock_guard guard(mutex); host_drafts[is_azahar?1:0]=current; }
+            { std::lock_guard guard(mutex); host_drafts[is_azahar]=current; }
 #endif
             SetWindowTextA(address_field,current.ip.c_str());
             SetWindowTextA(code_field,current.code.c_str());
@@ -611,7 +713,7 @@ struct View {
         if (!entry.ip.empty()) { ip=entry.ip; code=entry.code; }
 #ifdef DOUBLE_SHOT_AZAHAR
         for (unsigned i=0;i<saved_hosts.size();++i) {
-            auto profile=ReadPairing(PairingFor(i==1));
+            auto profile=ReadPairing(PairingFor(i));
             if (!profile.ip.empty()) saved_hosts[i]=std::move(profile);
         }
         if (ip.empty()) for (const auto& saved:saved_hosts) {
@@ -627,6 +729,9 @@ void ReadMotion(View& v) {
         struct Apartment { ~Apartment(){winrt::uninit_apartment();} } apartment;
         Accelerometer accel{nullptr}; Gyrometer gyro{nullptr};
         while (!v.stop) {
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+            if(v.blue_mode||v.output.Enabled()){std::this_thread::sleep_for(std::chrono::milliseconds(8));continue;}
+#endif
             if (v.motion_enabled && v.active && !v.panel) {
                 if (!accel || !gyro) {
                     accel=Accelerometer::GetDefault(); gyro=Gyrometer::GetDefault();
@@ -668,10 +773,21 @@ RECT Destination(HWND window,bool bottom=false) {
     GetClientRect(window,&bounds);
     return FitCanvas(bounds,bottom);
 }
-bool PaintFrame(HDC dc,RECT bounds,const std::vector<std::uint32_t>& pixels,bool bottom=false) {
+RECT FrameDestination(RECT bounds,bool bottom,bool physicalGamePad=false) {
+    // Physical3DS/DS uses the entire visible panel. Keep Handheld PC fitting
+    // unchanged, and use this same destination for the inverse touch mapping.
+    return physicalGamePad&&bottom?bounds:FitCanvas(bounds,bottom);
+}
+RECT InputBounds(View& view) {
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+    if(view.output.Enabled())return {0,0,854,480};
+#endif
+    RECT bounds{};GetClientRect(view.window,&bounds);return bounds;
+}
+bool PaintFrame(HDC dc,RECT bounds,const std::vector<std::uint32_t>& pixels,bool bottom=false,bool physicalGamePad=false) {
     const LONG wide=bottom?a::BottomWidth:Width, high=bottom?a::BottomHeight:Height;
     if (pixels.size()!=static_cast<std::size_t>(wide)*high) return false;
-    const auto dest=FitCanvas(bounds,bottom);
+    const auto dest=FrameDestination(bounds,bottom,physicalGamePad);
     if (dest.right<=dest.left || dest.bottom<=dest.top) return false;
     BITMAPINFO info{};
     info.bmiHeader={sizeof(BITMAPINFOHEADER),wide,-high,1,32,BI_RGB,0,0,0,0,0};
@@ -739,6 +855,9 @@ LRESULT CALLBACK RumbleWindow(HWND window, UINT message, WPARAM wparam, LPARAM l
     return DefWindowProcW(window,message,wparam,lparam);
 }
 void ShowRumbleStrength(View& view) {
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+    if(view.output.Enabled()){view.physical_rumble_page=!view.physical_rumble_page;view.overlay_open=false;view.Changed();return;}
+#endif
     if (view.rumble_popup) { SetForegroundWindow(view.rumble_popup); return; }
     INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_BAR_CLASSES};
     if (!InitCommonControlsEx(&controls)) return;
@@ -766,7 +885,11 @@ void ShowRumbleStrength(View& view) {
 }
 constexpr auto OverlayCommands=[] {
 #ifdef CEMUX_ALLY_CAMERA
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+    return std::array<UINT,9>{ShowConnection,ShowControls,ToggleHome,ToggleMic,SetNfcPaths,ToggleCamera,RumbleStrength,PhysicalGamePad,WM_CLOSE};
+#else
     return std::array<UINT,8>{ShowConnection,ShowControls,ToggleHome,ToggleMic,SetNfcPaths,ToggleCamera,RumbleStrength,WM_CLOSE};
+#endif
 #else
     if constexpr (AmiiboPicker) return std::array<UINT,7>{ShowConnection,ShowControls,ToggleHome,ToggleMic,SetNfcPaths,RumbleStrength,WM_CLOSE};
     else return std::array<UINT,6>{ShowConnection,ShowControls,ToggleHome,ToggleMic,RumbleStrength,WM_CLOSE};
@@ -779,7 +902,7 @@ struct OverlayRects {
     std::size_t visible;
 };
 OverlayRects OverlayAreas(HWND window,RECT r) {
-    const auto dpi=GetDpiForWindow(window);
+    const auto dpi=GetPropW(window,L"DoubleShotPhysicalOutput")?96:GetDpiForWindow(window);
     const auto px=[&](int n){return static_cast<LONG>(MulDiv(n,dpi?static_cast<int>(dpi):96,96));};
     const auto gap=px(8), chip=px(28), right=r.right-gap, homeSize=px(42);
     const auto homeLeft=(r.right-homeSize)/2, homeBottom=r.bottom-gap;
@@ -799,6 +922,16 @@ OverlayRects OverlayAreas(HWND window,RECT r) {
         const auto y=top+px(35)*static_cast<LONG>(i);
         a.rows[i]={gap,y,panelRight,y+px(35)};
     }
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+    const auto* view=reinterpret_cast<View*>(GetWindowLongPtrW(window,GWLP_USERDATA));
+    if(view&&view->blue_mode){
+        a.menu={24,16,144,50};a.picker={24,70,r.right-24,r.bottom-50};
+        a.pickerTitle={38,78,r.right-38,110};a.pickerFooter={24,r.bottom-86,r.right-24,r.bottom-50};
+        a.rowHeight=35;a.inset=12;a.visible=std::size_t(std::max(1L,(a.pickerFooter.top-a.pickerTitle.bottom)/a.rowHeight));
+        if(view->linked&&!view->setup&&!view->panel&&!view->blue_open&&!view->amiibo_open&&!view->overlay_open)
+            a.menu=a.home=a.amiibo={0,0,0,0};
+    }
+#endif
     return a;
 }
 HRESULT CreateNfcFolderDialog(ComPtr<IFileOpenDialog>& dialog) {
@@ -810,7 +943,7 @@ HRESULT CreateNfcFolderDialog(ComPtr<IFileOpenDialog>& dialog) {
 }
 void PickAmiiboFolder(View& v,nfc::Family family) {
     const auto index=FamilyIndex(family);
-    const auto title=std::wstring(L"Choose the ")+NfcNames[index]+L" folder on this device";
+    const auto title=std::wstring(L"Choose the ")+NfcNames[index]+L" folder on this PC";
     ComPtr<IFileOpenDialog> dialog;
     auto hr=CreateNfcFolderDialog(dialog);
     if (SUCCEEDED(hr)) hr=dialog->SetTitle(title.c_str());
@@ -829,7 +962,7 @@ void PickAmiiboFolder(View& v,nfc::Family family) {
     PWSTR path=nullptr;
     if (SUCCEEDED(hr)) hr=item->GetDisplayName(SIGDN_FILESYSPATH,&path);
     if (SUCCEEDED(hr) && path) {
-        v.nfc_folders[index]=path; v.amiibo_files.clear(); v.amiibo_start=0;
+        v.nfc_folders[index]=path;v.nfc_browser_dirs[index].clear();v.amiibo_files.clear();v.amiibo_kinds.clear(); v.amiibo_start=0;
         auto temp=v.nfc_preferences[index]; temp+=L".tmp";
         std::ofstream file(temp,std::ios::binary|std::ios::trunc);
         const auto encoded=v.nfc_folders[index].u8string();
@@ -841,11 +974,33 @@ void PickAmiiboFolder(View& v,nfc::Family family) {
     CoTaskMemFree(path); v.Changed();
 }
 void LoadAmiiboList(View& v) {
-    v.amiibo_files.clear(); v.amiibo_start=0; v.amiibo_row=-1;
+    v.amiibo_files.clear();v.amiibo_kinds.clear(); v.amiibo_start=0; v.amiibo_row=-1;
     const auto& folder=v.nfc_folders[FamilyIndex(v.nfc_family)];
     if (folder.empty()) return;
     std::error_code ec;
     const auto options=std::filesystem::directory_options::skip_permission_denied;
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+    if(v.blue_mode){
+        const auto root=std::filesystem::weakly_canonical(folder,ec);if(ec)return;
+        auto& selected=v.nfc_browser_dirs[FamilyIndex(v.nfc_family)];
+        auto current=selected.empty()?root:std::filesystem::weakly_canonical(selected,ec);
+        const auto inside=[&](const auto& path){const auto relative=path.lexically_relative(root);return path==root||(!relative.empty()&&*relative.begin()!=L"..");};
+        if(ec||!inside(current)||!std::filesystem::is_directory(current,ec)){ec.clear();current=root;}
+        selected=current;std::vector<std::pair<std::filesystem::path,unsigned char>> entries;
+        if(current!=root)entries.emplace_back(current.parent_path(),2);
+        for(auto i=std::filesystem::directory_iterator(current,options,ec),end=decltype(i){};!ec&&i!=end&&entries.size()<4096;i.increment(ec)){
+            std::error_code error;const auto canonical=std::filesystem::weakly_canonical(i->path(),error);if(error||!inside(canonical))continue;
+            if(i->is_directory(error)){entries.emplace_back(i->path(),1);continue;}
+            if(!i->is_regular_file(error))continue;
+            const auto ext=i->path().extension().wstring();const auto is=[&](const wchar_t* s){return !_wcsicmp(ext.c_str(),s);};
+            if(!(is(L".bin")||(v.nfc_family==nfc::Family::Amiibo&&(is(L".dat")||is(L".nfc")))||
+                (v.nfc_family==nfc::Family::Skylanders&&(is(L".sky")||is(L".dump")||is(L".dmp")))))continue;
+            const auto bytes=i->file_size(error);if(!error&&nfc::FigureSize(v.nfc_family,bytes))entries.emplace_back(i->path(),0);
+        }
+        std::sort(entries.begin(),entries.end(),[](const auto& a,const auto& b){return a.second!=b.second?a.second>b.second:_wcsicmp(a.first.filename().c_str(),b.first.filename().c_str())<0;});
+        for(const auto& entry:entries){v.amiibo_files.push_back(entry.first);v.amiibo_kinds.push_back(entry.second);}return;
+    }
+#endif
     for (auto i=std::filesystem::recursive_directory_iterator(folder,options,ec),end=decltype(i){};
          !ec && i!=end && v.amiibo_files.size()<4096; i.increment(ec)) {
         std::error_code fileError;
@@ -868,6 +1023,11 @@ void ScrollAmiibo(View& v,const OverlayRects& a,int delta) {
     v.Changed();
 }
 void ScanAmiibo(View& v,std::optional<std::size_t> index) {
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+    if(v.blue_mode&&index&&*index<v.amiibo_kinds.size()&&v.amiibo_kinds[*index]){
+        v.nfc_browser_dirs[FamilyIndex(v.nfc_family)]=v.amiibo_files[*index];LoadAmiiboList(v);v.Changed();return;
+    }
+#endif
     if (!v.linked) { v.AmiiboStatus(-2); return; }
     if ((index && *index>=v.amiibo_files.size()) || v.amiibo_result==-1 || v.dimensions_pending) return;
     const auto savedSlot=v.nfc_slots[FamilyIndex(v.nfc_family)];
@@ -1056,6 +1216,9 @@ RECT InfinitySlotRect(const OverlayRects& a,unsigned slot,bool azahar) {
 }
 void PaintAmiibo(View& v,HDC dc,const OverlayRects& a) {
     constexpr auto ink=RGB(45,68,84),blue=RGB(34,129,183);
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+    if(!v.blue_mode)
+#endif
     AmiiboBadge(dc,a.amiibo);
     if (v.amiibo_open) {
         const auto state=SaveDC(dc);
@@ -1070,10 +1233,16 @@ void PaintAmiibo(View& v,HDC dc,const OverlayRects& a) {
             v.nfc_family==nfc::Family::Dimensions?DimensionsSlots[slot]:L"";
         const bool dimensionsGrid=!v.nfc_categories && v.dimensions_grid && v.nfc_family==nfc::Family::Dimensions;
         const bool infinityGrid=!v.nfc_categories && v.infinity_grid && v.nfc_family==nfc::Family::Infinity;
-        const auto title=v.nfc_categories?(v.nfc_paths?L"Set NFC paths":L"NFC"):
+        auto title=v.nfc_categories?(v.nfc_paths?L"Set NFC paths":L"NFC"):
             dimensionsGrid?std::wstring(v.dimensions_moving>=0?L"Move: tap empty spot":L"LEGO Toy Pad"):
             infinityGrid?std::wstring(L"Disney Infinity base"):
             std::wstring(v.nfc_family==nfc::Family::Amiibo?L"Scan ":L"Place ")+NfcNames[index];
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        if(v.blue_mode&&!v.nfc_categories&&!dimensionsGrid&&!infinityGrid&&!v.sky_slots_open){
+            std::error_code error;const auto relative=std::filesystem::relative(v.nfc_browser_dirs[index],v.nfc_folders[index],error);
+            title=std::wstring(NfcNames[index])+(error||relative.empty()||relative==L"."?L"":L" / "+relative.wstring());
+        }
+#endif
         auto titleRect=a.pickerTitle;
         if (!dimensionsGrid && !infinityGrid && !v.nfc_categories && nfc::Slots(v.nfc_family)>1) {
             auto slotRect=titleRect; slotRect.left=a.picker.left+(a.picker.right-a.picker.left)*3/5;
@@ -1088,7 +1257,7 @@ void PaintAmiibo(View& v,HDC dc,const OverlayRects& a) {
         if (skyGrid) {
             std::array<View::SkyMount,nfc::MaxSlots> mounts;
             { std::lock_guard lock(v.mutex); mounts=v.sky_mounts; }
-            const unsigned count=(v.figure_write_caps&nfc::Skylanders16)?nfc::MaxSlots:1;
+            const unsigned count=v.SkySlotCount();
             for (unsigned i=0;i<count;++i) {
                 auto cell=SkySlotRect(a,i);
                 InflateRect(&cell,-2,-2);
@@ -1135,19 +1304,32 @@ void PaintAmiibo(View& v,HDC dc,const OverlayRects& a) {
                 SelectObject(dc,brush); SelectObject(dc,old); DeleteObject(pen);
                 InflateRect(&cell,-5,0);
                 const auto name=mounts[i].bytes.empty()?L"Empty":mounts[i].path.stem().wstring();
-                PutText(dc,cell,std::wstring(InfinitySlots[i])+L": "+name,ink);
+                PutText(dc,cell,std::wstring(v.azahar?(i==0?L"Play Set":L"Character"):InfinitySlots[i])+L": "+name,ink);
             }
         }
-        const auto rows=(skyGrid || dimensionsGrid || infinityGrid)?0:v.nfc_categories?NfcNames.size():last-v.amiibo_start;
+        auto rows=(skyGrid || dimensionsGrid || infinityGrid)?0:v.nfc_categories?NfcNames.size():last-v.amiibo_start;
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        if(!v.blue_mode&&v.output.Enabled()&&v.nfc_categories&&!v.nfc_paths&&!v.melonds)++rows;
+#endif
         for (std::size_t i=0;i<rows;++i) {
             const auto y=a.pickerTitle.bottom+static_cast<LONG>(i)*a.rowHeight;
             const RECT row{a.picker.left+a.inset,y,a.picker.right-a.inset,y+a.rowHeight};
             if (i%2) Gloss(dc,row,RGB(237,246,250),RGB(229,240,247));
             if (v.nfc_categories) {
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+                if(i==NfcNames.size()){PutText(dc,row,L"Physical amiibo (read-only)",ink);continue;}
+#endif
                 const auto status=v.nfc_paths?(v.nfc_folders[i].empty()?L"  (not set)":L"  (set)"):L"";
-                const bool disabled=v.azahar && i==FamilyIndex(nfc::Family::Dimensions);
+                const bool disabled=v.melonds || (v.azahar && i==FamilyIndex(nfc::Family::Dimensions));
                 PutText(dc,row,std::wstring(NfcNames[i])+(disabled?L"  (unavailable)":status),disabled?RGB(120,140,152):ink);
-            } else PutText(dc,row,v.amiibo_files[v.amiibo_start+i].lexically_relative(folder).wstring(),ink);
+            } else {
+                const auto entry=v.amiibo_start+i;auto label=v.amiibo_files[entry].lexically_relative(folder).wstring();
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+                if(v.blue_mode&&entry<v.amiibo_kinds.size())label=v.amiibo_kinds[entry]==2?L"< Up one folder":
+                    (v.amiibo_kinds[entry]==1?L"[Folder] ":L"")+v.amiibo_files[entry].filename().wstring();
+#endif
+                PutText(dc,row,label,ink);
+            }
         }
         if (!skyGrid && !dimensionsGrid && !infinityGrid && !v.nfc_categories && v.amiibo_files.empty()) {
             const RECT row{a.picker.left+a.inset,a.pickerTitle.bottom,a.picker.right-a.inset,a.pickerTitle.bottom+a.rowHeight};
@@ -1190,13 +1372,19 @@ void PaintAmiibo(View& v,HDC dc,const OverlayRects& a) {
             result==-6?L"Couldn't open the folder picker":result==-7?L"Figure file changed; write not saved":
             result==-8?L"Couldn't save the figure":result==-9?L"Figure changes saved":
             result==-10?L"Use a local figure file for saving":L"No reply. Try again.";
-        const RECT toast{a.amiibo.right+a.inset,a.amiibo.top,a.home.left-a.inset,a.amiibo.bottom};
+        RECT toast{a.amiibo.right+a.inset,a.amiibo.top,a.home.left-a.inset,a.amiibo.bottom};
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        if(v.blue_mode)toast={24,a.picker.bottom+4,a.picker.right,a.picker.bottom+43};
+#endif
         if (result!=int(Result::Scanned) && toast.right>toast.left) {
             OverlayShade(dc,toast,RGB(244,251,255),232); PutText(dc,toast,message,ink);
         }
     }
 }
 void PaintOverlay(View& v,HDC dc,RECT r,const std::wstring& status) {
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+    if(v.blue_mode&&!v.amiibo_open&&!v.overlay_open)return;
+#endif
     const auto a=OverlayAreas(v.window,r);
     constexpr auto ink=RGB(45,68,84), blue=RGB(34,129,183), rim=RGB(154,185,202);
     const auto font=CreateFontW(-std::max(14L,a.inset*16/9),0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,
@@ -1210,6 +1398,10 @@ void PaintOverlay(View& v,HDC dc,RECT r,const std::wstring& status) {
     const auto centerX=(a.menu.left+a.menu.right)/2,centerY=(a.menu.top+a.menu.bottom)/2;
     const auto pen=CreatePen(PS_SOLID,std::max(1L,a.inset/4),blue);
     SelectObject(dc,pen);
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+    if(v.blue_mode)PutText(dc,a.menu,L"< Menu",blue);
+    else
+#endif
     if (v.overlay_open || v.amiibo_open) {
         MoveToEx(dc,centerX-4,centerY-4,nullptr); LineTo(dc,centerX+5,centerY+5);
         MoveToEx(dc,centerX-4,centerY+4,nullptr); LineTo(dc,centerX+5,centerY-5);
@@ -1217,7 +1409,11 @@ void PaintOverlay(View& v,HDC dc,RECT r,const std::wstring& status) {
         MoveToEx(dc,centerX-a.inset,centerY+dy,nullptr); LineTo(dc,centerX+a.inset,centerY+dy);
     }
     RestoreDC(dc,saved); DeleteObject(pen);
-    if (v.show_home) HomeBadge(dc,a.home);
+    if (v.show_home
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        &&!v.blue_mode
+#endif
+    ) HomeBadge(dc,a.home);
     if constexpr (AmiiboPicker) PaintAmiibo(v,dc,a);
     if (v.overlay_open) {
         const auto panelState=SaveDC(dc);
@@ -1231,9 +1427,13 @@ void PaintOverlay(View& v,HDC dc,RECT r,const std::wstring& status) {
         const std::array labels{L"Connection",L"Controllers",L"Show HOME button",
             mic==2?L"Microphone (live)":L"Microphone",AmiiboPicker?L"Set NFC paths":ExitLabel,
 #ifdef CEMUX_ALLY_CAMERA
-            v.camera_state==2?L"Camera (live)":v.camera_state<0?L"Camera (retrying)":v.camera_enabled?L"Camera (waiting)":L"Camera",
+            v.camera_state==2?L"Camera (live)":v.camera_state==-2?L"Camera (stock profile needed)":v.camera_state<0?L"Camera (retrying)":v.camera_enabled?L"Camera (waiting)":L"Camera",
 #endif
-            L"Rumble strength",ExitLabel};
+            L"Rumble strength",
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+            L"Physical Wii U GamePad...",
+#endif
+            ExitLabel};
         const auto border=CreateSolidBrush(rim);
         const auto highlight=CreateSolidBrush(blue);
         for (unsigned i=0;i<a.rows.size();++i) {
@@ -1269,19 +1469,36 @@ void PaintOverlay(View& v,HDC dc,RECT r,const std::wstring& status) {
     if (font) DeleteObject(font);
 }
 void EndTouch(View& v,bool cancel);
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+void OpenBlueMenu(View& v,unsigned page);
+#endif
 bool OverlayPress(View& v,POINT p) {
     if (!Overlay || v.setup || v.panel) return false;
-    RECT bounds{}; GetClientRect(v.window,&bounds);
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+    if(v.blue_mode&&!v.amiibo_open)return false;
+#endif
+    const auto bounds=InputBounds(v);
     const auto a=OverlayAreas(v.window,bounds);
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+    if(v.blue_mode&&PtInRect(&a.menu,p)){OpenBlueMenu(v,0);return true;}
+#endif
     if (PtInRect(&a.menu,p)) { v.amiibo_open=false; v.overlay_open=!v.overlay_open; v.Changed(); return true; }
     if constexpr (AmiiboPicker) {
-        if (PtInRect(&a.amiibo,p)) {
+        if (
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+            !v.blue_mode&&
+#endif
+            PtInRect(&a.amiibo,p)) {
             v.overlay_open=false; v.amiibo_open=!v.amiibo_open;
             v.nfc_categories=true; v.nfc_paths=false; v.amiibo_row=-1;
             v.Changed(); return true;
         }
     }
-    if (v.show_home && PtInRect(&a.home,p)) {
+    if (v.show_home &&
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        !v.blue_mode&&
+#endif
+        PtInRect(&a.home,p)) {
         v.amiibo_open=false; v.overlay_open=false; SendMessageW(v.window,WM_COMMAND,PulseHome,0); v.Changed(); return true;
     }
     if (v.amiibo_open) {
@@ -1330,7 +1547,7 @@ bool OverlayPress(View& v,POINT p) {
             v.Changed(); return true;
         }
         if (!v.nfc_categories && v.sky_slots_open && v.nfc_family==nfc::Family::Skylanders) {
-            const unsigned count=(v.figure_write_caps&nfc::Skylanders16)?nfc::MaxSlots:1;
+            const unsigned count=v.SkySlotCount();
             for (unsigned i=0;i<count;++i) {
                 const auto cell=SkySlotRect(a,i);
                 if (PtInRect(&cell,p)) {
@@ -1356,9 +1573,14 @@ bool OverlayPress(View& v,POINT p) {
             else ScanAmiibo(v,std::nullopt);
         } else if (PtInRect(&a.picker,p) && p.y>=a.pickerTitle.bottom) {
             if (!v.nfc_categories) { v.amiibo_press=p; v.amiibo_row=static_cast<int>(v.amiibo_start)+row; }
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+            else if(row==int(NfcNames.size())&&!v.blue_mode&&v.output.Enabled()&&!v.nfc_paths&&!v.melonds){
+                v.Status(v.output.ScanPhysical()?L"Hold an amiibo to the GamePad. Read-only scan started.":L"Physical NFC is unavailable or a scan is already running.");
+            }
+#endif
             else if (static_cast<std::size_t>(row)<NfcNames.size()) {
                 const auto family=static_cast<nfc::Family>(row);
-                if (v.azahar && family==nfc::Family::Dimensions) return true;
+                if (v.melonds || (v.azahar && family==nfc::Family::Dimensions)) return true;
                 if (v.nfc_paths) PickAmiiboFolder(v,family);
                 else { v.nfc_family=family; v.nfc_categories=false;
                     v.dimensions_grid=family==nfc::Family::Dimensions; v.dimensions_moving=-1;
@@ -1388,7 +1610,7 @@ bool OverlayPress(View& v,POINT p) {
 }
 void AmiiboPointer(View& v,POINT p,bool release) {
     if (v.amiibo_row==-1) return;
-    RECT bounds{}; GetClientRect(v.window,&bounds);
+    const auto bounds=InputBounds(v);
     const auto a=OverlayAreas(v.window,bounds);
     const auto delta=v.amiibo_press.y-p.y;
     if (v.amiibo_row==-2) {
@@ -1403,12 +1625,26 @@ void AmiiboPointer(View& v,POINT p,bool release) {
     }
     if (release) v.amiibo_row=-1;
 }
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+bool BlueVisible(const View& v);
+void OpenBlueMenu(View& v,unsigned page=0);
+void DrawBlueMenu(View& v,HDC dc);
+bool BlueMenuPointer(View& v,POINT p,bool start);
+void MaintainBlueMenu(View& v);
+#endif
 void PointerAt(View& v,POINT p,bool start) {
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+    if(v.blue_mode){
+        RECT r{};GetClientRect(v.window,&r);
+        POINT bluePoint{p.x*854/std::max(1L,r.right),p.y*480/std::max(1L,r.bottom)};
+        if(BlueMenuPointer(v,bluePoint,start))return;
+    }
+#endif
     if (v.setup) return;
     if (v.panel) {
         if (!v.CanEditBindings()) return;
         if (!start) return;
-        RECT bounds{}; GetClientRect(v.window,&bounds);
+        const auto bounds=InputBounds(v);
         for (unsigned i=0;i<ctl::Default.size();++i) {
             const auto row=ControlRow(bounds,i);
             if (PtInRect(&row,p)) {
@@ -1419,7 +1655,11 @@ void PointerAt(View& v,POINT p,bool start) {
     }
     if (start && OverlayPress(v,p)) { EndTouch(v,true); return; }
     if (!start && v.amiibo_open) { AmiiboPointer(v,p,false); return; }
-    const auto dst=Destination(v.window,v.azahar);
+    bool physicalGamePad=false;
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+    physicalGamePad=v.blue_mode;
+#endif
+    const auto dst=FrameDestination(InputBounds(v),v.azahar,physicalGamePad);
     std::lock_guard lock(v.mutex);
     if (!start && !v.touch) return;
     if (auto xy=ctl::TouchAt(p.x-dst.left,p.y-dst.top,dst.right-dst.left,dst.bottom-dst.top,!start)) {
@@ -1432,6 +1672,11 @@ void EndTouch(View& v,bool cancel) {
     v.touch=false;
     if (cancel) v.pending_tap=false;
 }
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+bool PhysicalSetupTouch(View& v,POINT p,bool start);
+void FinishPhysicalEdit(View& v,bool commit);
+void DrawPhysicalSetup(View& v,HDC dc,const std::wstring& status);
+#endif
 void RefreshControllers(View& v,std::uint64_t now) {
     if (!v.panel || !v.controller_choice || now<v.refresh_choices_at ||
         SendMessageW(v.controller_choice,CB_GETDROPPEDSTATE,0,0)) return;
@@ -1469,9 +1714,100 @@ void CaptureBinding(View& v,const ctl::DeviceState& state) {
     v.SaveBindings(state.raw,for_azahar);
 }
 
-void UpdateControls(View& v) {
+void UpdateControls(View& v,std::uint64_t physicalNow=0) {
     const auto now=a::Now();
     v.active=GetForegroundWindow()==v.window;
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+    if(v.output.Enabled()) {
+        v.output.Maintain();
+        v.active=true;
+        const auto sample=v.output.Read();
+        unsigned irResult{};if(v.output.TakeIrResult(irResult))v.Status(L"IR read-only probe finished (status "+std::to_wstring(irResult)+L"). Peer/base compatibility is not verified; no figures were written.");
+        std::array<std::uint8_t,540> tag{};unsigned tagError{};
+        if(!v.blue_mode&&v.output.TakeTag(tag,tagError)){
+            if(tagError)v.Status(L"Physical NFC read failed ("+std::to_wstring(tagError)+L"). No tag was written.");
+            else{
+                {std::lock_guard guard(v.mutex);v.amiibo_to_send.assign(2+tag.size(),0);std::copy(tag.begin(),tag.end(),v.amiibo_to_send.begin()+2);v.amiibo_write_path.clear();}
+                v.Status(L"Physical amiibo read; sending read-only snapshot. Physical write-back is disabled.");
+            }
+        }
+        ctl::DeviceState state;
+        const auto now=physicalNow?physicalNow:doubleshot::device::Now();
+        if(sample.stamp) {
+            state.connected=state.sensors=state.sensor_sample=state.rumble=true;
+            const auto& b=sample.raw;const auto buttons=(unsigned(b[80])<<16)|(unsigned(b[2])<<8)|b[3];
+            constexpr std::array<unsigned,16> masks{0x8000,0x4000,0x2000,0x1000,0x20,0x10,0x80,0x40,8,4,0x200,0x100,0x800,0x400,0x800000,0x400000};
+            for(unsigned i=0;i<masks.size();++i)if(buttons&masks[i])state.buttons|=1u<<i;
+            for(unsigned i=0;i<4;++i){const auto raw=unsigned(b[6+2*i])|(unsigned(b[7+2*i])<<8);state.axes[i]=doubleshot::device::PhysicalNeutral::Axis(raw);}
+            const auto physicalMotion=doubleshot::device::PhysicalMotion::Decode(b);
+            state.motion.accel=physicalMotion.accel;
+            state.motion.gyro=physicalMotion.gyro;
+            v.physical_neutral.Apply(state.motion.accel,state.motion.gyro,sample.stamp);
+            if((buttons&2)&&!(v.physical_buttons&2))++v.physical_home_presses;
+            v.physical_buttons=buttons;
+            if(std::ranges::any_of(state.motion.gyro,[](double n){return std::abs(n)>0.02;}))++v.physical_motion_samples;
+            auto gesture=v.blue_mode?v.shortcuts.Poll(buttons&2,buttons&0x200000u,now):v.output.Gestures().Poll(buttons&2,now);
+            if(gesture.menu)++v.physical_menu_holds;
+            if(gesture.home)++v.physical_native_home;
+            if(gesture.home&&v.setup&&v.physical_editor.Active()){
+                FinishPhysicalEdit(v,false);v.Changed();
+            }
+            if(gesture.menu&&v.blue_mode){OpenBlueMenu(v);gesture.menu=false;}
+            if(gesture.menu){
+                FinishPhysicalEdit(v,true);
+                if(v.setup)SendMessageW(v.window,WM_COMMAND,ShowConnection,0);
+                const bool was_panel=v.panel.exchange(false);
+                v.selected=-1;v.overlay_open=was_panel||!v.overlay_open;v.amiibo_open=false;v.physical_rumble_page=false;
+                EndTouch(v,true);v.Changed();
+            }
+            if(gesture.home){
+                if(v.blue_mode){v.blue_latched=false;v.blue_open=false;v.blue_autoresume=false;}
+                v.physical_code_reveal=v.physical_forget_confirm=false;
+                if(v.setup&&v.linked)SendMessageW(v.window,WM_COMMAND,ShowConnection,0);
+                v.panel=false;v.selected=-1;v.overlay_open=false;v.amiibo_open=false;v.physical_rumble_page=false;
+                EndTouch(v,true);v.home_until=a::Now()+125000;v.Changed();
+            }
+            unsigned x=0,y=0,pressure=0;
+            for(unsigned i=0;i<10;++i){x+=b[36+4*i]|((b[37+4*i]&15u)<<8);y+=b[38+4*i]|((b[39+4*i]&15u)<<8);}
+            for(unsigned i=0;i<4;++i)pressure|=((b[37+2*i]>>4)&7u)<<(3*i);
+            const POINT point{LONG(std::clamp((int(x/10)-100)*853/3895,0,853)),LONG(std::clamp((3895-int(y/10))*479/3695,0,479))};
+            if(v.physical_rumble_page){
+                if(pressure&&!v.output.Touching()){
+                    if(point.x<130||point.x>724||point.y<120||point.y>320)v.physical_rumble_page=false;
+                    else {const auto level=unsigned(std::clamp((point.x-160)*100/534,0L,100L));v.rumble_strength=level;v.SaveRumble();}
+                    v.Changed();
+                }
+            }else if(pressure){
+                v.physical_last_touch=point;
+                if(!BlueMenuPointer(v,point,!v.output.Touching())&&!PhysicalSetupTouch(v,point,!v.output.Touching()))PointerAt(v,point,!v.output.Touching());
+            }
+            else if(v.output.Touching()){
+                const bool setup_contact=v.physical_setup_contact;
+                v.physical_setup_contact=false;
+                if(v.amiibo_open&&!setup_contact)AmiiboPointer(v,v.physical_last_touch,true);
+                EndTouch(v,false);
+            }
+            v.output.Touching()=pressure!=0;
+        }else{
+            v.shortcuts.Silence(now);v.physical_neutral.Reset();v.output.Gestures().Reset();EndTouch(v,true);v.output.Touching()=false;v.physical_setup_contact=false;
+        }
+        {std::lock_guard guard(v.mutex);v.pad_state=state;}
+        v.device_name=L"Wii U GamePad via ESP32-C5";
+        const bool want=v.rumble_enabled&&(v.pulse_until>a::Now()||(v.linked&&!v.setup&&!v.panel&&v.rumble_until>a::Now()));
+        v.output.Rumble(want,v.rumble_strength);CaptureBinding(v,state);
+        if(v.output.Simulated()||!sample.stamp){
+            std::wstring text(sample.status.begin(),sample.status.end());
+            if(sample.code<256){text+=L" | SYNC code: ";constexpr const wchar_t* names[]{L"spade",L"heart",L"diamond",L"club"};for(int shift=6;shift>=0;shift-=2){text+=names[(sample.code>>shift)&3];text+=L" ";}}
+            if(!sample.stamp)v.Status(text);
+        }
+        if(v.panel||v.setup)v.Changed();
+        return;
+    }
+    if(v.blue_mode){
+        // GamePad mode must never silently read a virtual Xbox/handheld source.
+        std::lock_guard guard(v.mutex);v.pad_state={};v.device_name=L"Waiting for ESP32-C5 GamePad input";return;
+    }
+#endif
     ctl::DeviceState state;
     if (v.device) {
         state=v.device->Poll(now);
@@ -1491,6 +1827,52 @@ void UpdateControls(View& v) {
     CaptureBinding(v,state);
     if (v.panel || v.setup) v.Changed();
 }
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+void DrawControls(View& v,HDC dc,RECT r);
+bool PublishNativeDeviceFrame(View& v){
+    if(!v.native_passthrough||v.blue_open||v.setup||v.panel||v.overlay_open)return false;
+    // Both the receiving thread and UI resume path can publish. Serialize the
+    // stamp with the immutable frame so an older UI snapshot cannot replace a
+    // newer source frame. Non-atomic menu flags are read only by the UI below.
+    std::lock_guard guard(v.mutex);
+    if(v.native_yuv_generation!=v.connection||!v.native_yuv)return false;
+    if(v.native_yuv_stamp!=v.published_yuv_stamp&&v.output.PublishI420(*v.native_yuv,v.native_yuv_stamp))v.published_yuv_stamp=v.native_yuv_stamp;
+    return true;
+}
+void PublishDeviceView(View& v) {
+    if(!v.output.Enabled())return;
+    v.native_passthrough=v.blue_mode&&!v.azahar&&!BlueVisible(v)&&!v.setup&&!v.panel&&!v.overlay_open&&!v.amiibo_open&&!v.physical_rumble_page;
+    static std::uint64_t due=0;const auto now=doubleshot::device::Now();
+    if(now<due)return;due+=16683;if(due<now)due=now+16683;
+    if(PublishNativeDeviceFrame(v))return;
+    static doubleshot::device::DeviceCanvas canvas;
+    if(!canvas.Prepare())return;
+    RECT bounds{0,0,854,480};FillRect(canvas.dc,&bounds,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+    std::shared_ptr<const std::vector<std::uint32_t>> frame;std::wstring status;
+    {std::lock_guard guard(v.mutex);frame=v.pixels;status=v.status;}
+    if(BlueVisible(v))DrawBlueMenu(v,canvas.dc);
+    else if(v.setup)DrawPhysicalSetup(v,canvas.dc,status);
+    else if(v.panel)DrawControls(v,canvas.dc,bounds);
+    else{
+        if(v.blue_mode&&v.amiibo_open)Gloss(canvas.dc,bounds,RGB(8,77,151),RGB(4,32,86));
+        else if(frame)PaintFrame(canvas.dc,bounds,*frame,v.azahar,v.blue_mode);
+        else PutText(canvas.dc,{30,210,824,270},status,RGB(220,245,255));
+        PaintOverlay(v,canvas.dc,bounds,status);
+    }
+    if(v.physical_rumble_page){
+        RECT area{130,120,724,320};Gloss(canvas.dc,area,RGB(250,253,255),RGB(210,232,245));
+        PutText(canvas.dc,{160,140,694,180},L"Rumble strength: "+std::to_wstring(v.rumble_strength.load())+L"%",RGB(40,70,90));
+        RECT track{160,205,694,242};FillRect(canvas.dc,&track,static_cast<HBRUSH>(GetStockObject(LTGRAY_BRUSH)));
+        track.right=160+534*LONG(v.rumble_strength.load())/100;const auto blue=CreateSolidBrush(RGB(40,150,210));FillRect(canvas.dc,&track,blue);DeleteObject(blue);
+        PutText(canvas.dc,{160,263,694,300},L"Tap the bar to adjust; tap outside to close",RGB(40,70,90));
+    }
+    RECT padding{854,0,864,480};FillRect(canvas.dc,&padding,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+    GdiFlush();v.output.Publish(canvas.Pixels());
+    const auto sample=v.output.Read();
+    if(sample.state==doubleshot::device::State::Streaming&&!v.output.Simulated()&&!v.setup&&!v.panel&&
+        (!v.blue_mode||(!v.blue_open&&!v.amiibo_open)))ShowWindow(v.window,SW_HIDE);
+}
+#endif
 void DrawControls(View& v,HDC dc,RECT r) {
     constexpr auto white=RGB(217,241,252);
     RECT line{12,74,r.right-12,100};
@@ -1498,7 +1880,8 @@ void DrawControls(View& v,HDC dc,RECT r) {
     const bool for_azahar=v.EditsAzaharBindings();
     PutText(dc,line,!editable?L"Choose the source here. Map buttons and sticks in the emulator's controller settings.":
         v.selected>=0?L"Press the new button to assign.":for_azahar?
-        L"AzaharX layout: tap an action, then press the button to assign.":L"Tap an action to remap it.",white);
+        L"Tap a game action, then press the button to assign.":HostProfile?
+        L"Tap a virtual button to assign. CemuX Input Settings maps these positions to game actions.":L"Tap an action to remap it.",white);
     const auto pressed=v.pad_state.buttons;
     ctl::Bindings map;
     { std::lock_guard lock(v.mutex); map=v.Bindings(v.pad_state.raw,for_azahar); }
@@ -1511,7 +1894,7 @@ void DrawControls(View& v,HDC dc,RECT r) {
         FillRect(dc,&cell,brush); DeleteObject(brush);
         cell.left+=8;
         PutText(dc,cell,!editable?ctl::SourceName(map[i],v.pad_state.raw):
-            std::wstring(ctl::TargetNames[i])+L"  <-  "+ctl::SourceName(map[i],v.pad_state.raw),white);
+            std::wstring(HostProfile&&!for_azahar?ctl::CemuTargetNames[i]:ctl::TargetNames[i])+L"  <-  "+ctl::SourceName(map[i],v.pad_state.raw),white);
     }
     const auto& p=v.pad_state.axes;
     const auto sticks=!v.pad_state.connected?L"No gamepad detected. Check Handheld Companion's virtual controller.":
@@ -1549,7 +1932,7 @@ void Layout(View& v) {
     ShowWindow(v.swap_buttons,v.panel && v.CanEditBindings()?SW_SHOW:SW_HIDE);
 #ifdef DOUBLE_SHOT_AZAHAR
     MoveWindow(v.swap_xy,504,9,116,32,TRUE);
-    ShowWindow(v.swap_xy,v.panel && v.EditsAzaharBindings()?SW_SHOW:SW_HIDE);
+    ShowWindow(v.swap_xy,v.panel && v.CanEditBindings()?SW_SHOW:SW_HIDE);
 #endif
     if constexpr (HostProfile && !Overlay) {
         MoveWindow(v.home_button,248,9,82,32,TRUE);
@@ -1586,6 +1969,13 @@ void Layout(View& v) {
     }
     SetWindowTextW(v.controls_button,v.panel?L"Done":L"Controls");
     SetWindowTextW(v.setup_button,v.setup?L"Game view":L"Connection");
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+    if(v.blue_mode&&!v.panel){
+        for(auto child:{v.setup_button,v.controls_button,v.rumble_button,v.swap_buttons,v.swap_xy,v.controller_choice,
+            v.address_field,v.code_field,v.connect_button,v.forget_button,v.home_button})ShowWindow(child,SW_HIDE);
+        for(auto tab:v.host_tabs)ShowWindow(tab,SW_HIDE);
+    }
+#endif
     v.Changed();
 }
 std::string Field(HWND field) {
@@ -1609,7 +1999,7 @@ bool LanAddress(const std::string& ip) {
     return sscanf_s(ip.c_str(),"%3u.%3u.%3u.%3u%n",&a0,&b,&c,&d,&length)==4 &&
         static_cast<std::size_t>(length)==ip.size() && c<=255 && d<=255 &&
         ((a0==10 && b<=255) || (a0==192 && b==168) || (a0==172 && b>=16 && b<=31) ||
-         (a0==127 && b==0 && c==0 && d==1));
+         (a0==127 && b==0 && c==0 && d>=1 && d<=3));
 }
 void StartLink(View& view,bool automatic=false) {
 #ifdef DOUBLE_SHOT_AZAHAR
@@ -1645,11 +2035,209 @@ void SelectHostTab(View& view,unsigned tab,bool reload=false) {
     view.host_tab=tab;
     SetWindowTextA(view.address_field,saved.ip.c_str());
     SetWindowTextA(view.code_field,saved.code.c_str());
-    view.Status(tab==2?L"melonDSX host not available in this build.":saved.ip.empty()?
+    view.Status(saved.ip.empty()?
         L"On the PC, open File > Set up Double Shot.":L"Saved pairing. Connect to use this host.");
     Layout(view);
 }
 
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+void FinishPhysicalEdit(View& v,bool commit){
+    if(!v.physical_editor.Active())return;
+    const auto field=v.physical_editor.field;
+    v.physical_editor.Finish(commit);
+    SetWindowTextA(field==doubleshot::setup::Field::Address?v.address_field:v.code_field,v.physical_editor.value.c_str());
+    v.Changed();
+}
+bool PhysicalSetupTouch(View& v,POINT p,bool start){
+    namespace s=doubleshot::setup;
+    if(!start&&v.physical_setup_contact)return true;
+    if(!v.setup)return false;
+    v.physical_setup_contact=true;
+    if(!start)return true;
+    EndTouch(v,true);
+    for(unsigned i=0;i<3;++i)if(s::Tab(i).Contains(p.x,p.y)){
+        FinishPhysicalEdit(v,true);v.physical_code_reveal=v.physical_forget_confirm=false;
+        SelectHostTab(v,i);return true;
+    }
+    if(s::Menu.Contains(p.x,p.y)){
+        FinishPhysicalEdit(v,true);v.physical_code_reveal=v.physical_forget_confirm=false;
+        SendMessageW(v.window,WM_COMMAND,ShowConnection,0);v.overlay_open=true;v.Changed();return true;
+    }
+    if(s::Address.Contains(p.x,p.y)||s::Code.Contains(p.x,p.y)){
+        const auto field=s::Address.Contains(p.x,p.y)?s::Field::Address:s::Field::Code;
+        FinishPhysicalEdit(v,true);v.physical_forget_confirm=false;
+        v.physical_editor.Begin(field,Field(field==s::Field::Address?v.address_field:v.code_field));v.Changed();return true;
+    }
+    if(s::Reveal.Contains(p.x,p.y)){v.physical_forget_confirm=false;v.physical_code_reveal=!v.physical_code_reveal;v.Changed();return true;}
+    if(v.physical_editor.Active()){
+        for(const auto& key:s::Keyboard)if(key.area.Contains(p.x,p.y)){
+            const auto field=v.physical_editor.field;
+            if(v.physical_editor.Apply(key)){
+                SetWindowTextA(field==s::Field::Address?v.address_field:v.code_field,v.physical_editor.value.c_str());
+                v.Changed();
+            }
+            return true;
+        }
+        return true;
+    }
+    if(s::Connect.Contains(p.x,p.y)){
+        v.physical_forget_confirm=v.physical_code_reveal=false;
+        SendMessageW(v.window,WM_COMMAND,ConnectHost,0);
+    }else if(s::Disconnect.Contains(p.x,p.y)){
+        {std::lock_guard guard(v.mutex);if(v.host_tab<v.host_drafts.size())v.host_drafts[v.host_tab]=PairingRecord{Field(v.address_field),Field(v.code_field)};
+            v.ip.clear();v.code.clear();v.use_saved_hosts=false;++v.connection;v.pixels.reset();}
+        v.linked=false;v.return_from_connection=false;v.home_until=v.rumble_until=0;
+        v.physical_forget_confirm=v.physical_code_reveal=false;v.output.Capture(0);
+        v.Status(L"Disconnected. Saved pairing retained; tap Connect to reconnect.");
+    }else if(s::Forget.Contains(p.x,p.y)){
+        if(v.physical_forget_confirm){v.physical_forget_confirm=false;SendMessageW(v.window,WM_COMMAND,ForgetHost,0);}
+        else{v.physical_forget_confirm=true;v.Status(L"Tap Confirm forget again to remove only this emulator's saved pairing.");}
+    }else v.physical_forget_confirm=false;
+    v.Changed();return true;
+}
+template<class Tap> void TypePhysicalField(View& v,doubleshot::setup::Field field,const std::string& text,Tap&& tap){
+    namespace s=doubleshot::setup;
+    tap(field==s::Field::Address?s::Address:s::Code);
+    tap(s::Keyboard[41].area);
+    for(char c:text){
+        const bool upper=c>='A'&&c<='Z',letter=upper||(c>='a'&&c<='z');
+        if(letter&&v.physical_editor.capitals!=upper)tap(s::Keyboard[30].area);
+        const char lower=upper?char(c-'A'+'a'):c;
+        const auto found=std::ranges::find_if(s::Keyboard,[&](const auto& key){return key.action==s::Action::Character&&key.value==lower;});
+        if(found==s::Keyboard.end())throw std::runtime_error("Unsupported touch-keyboard fixture character");
+        tap(found->area);
+    }
+    tap(s::Keyboard[43].area);
+    if(Field(field==s::Field::Address?v.address_field:v.code_field)!=text)
+        throw std::runtime_error("Touch keyboard did not preserve exact typed text");
+}
+void Put16(std::uint8_t* p,unsigned v);
+void PhysicalSetupSelfTest(View& v,const std::filesystem::path& directory){
+    namespace s=doubleshot::setup;
+    const auto audit=directory/(L"physical-setup-"+std::to_wstring(GetTickCount64()));
+    if(!std::filesystem::create_directory(audit))throw std::runtime_error("Fresh physical setup test directory unavailable");
+    const auto oldPairing=v.pairing;v.pairing=audit/L"GamePad-Link-pairing.bin";
+    v.physical_rumble_page=false;v.overlay_open=false;v.amiibo_open=false;v.setup=true;v.panel=false;v.linked=false;v.home_until=0;
+    v.saved_hosts={};v.host_drafts={};v.host_tab=0;SetWindowTextW(v.address_field,L"");SetWindowTextW(v.code_field,L"");
+    std::array<std::uint8_t,128> raw{};for(unsigned i=0;i<4;++i)Put16(raw.data()+6+2*i,2050);
+    const auto feed=[&]{if(!v.output.TestInput(raw))throw std::runtime_error("Physical setup input injection failed");UpdateControls(v);};
+    const auto tap=[&](s::Rect area){
+        const auto x=(area.left+area.right)/2,y=(area.top+area.bottom)/2;
+        const auto rx=100+x*3895/853,ry=3895-y*3695/479;
+        for(unsigned i=0;i<10;++i){Put16(raw.data()+36+4*i,unsigned(rx));Put16(raw.data()+38+4*i,unsigned(ry));}
+        raw[37]|=0x10;feed();
+        if(v.touch||v.pending_tap)throw std::runtime_error("Connection-screen touch leaked into the game");
+        raw[37]&=0x0f;feed();
+    };
+    constexpr std::array<const char*,3> codes{"F04EB1C928DFD13910DB57EE61CAA112","8E6xySjf0TkQ21fuYcqhEg","AF4EB1C928D7459810ADB57EE6DCA112"};
+    v.amiibo_open=true;v.nfc_categories=false;v.amiibo_row=0;
+    const auto tag_before=v.amiibo_to_send;tap(s::Address);
+    if(v.amiibo_row!=0||v.amiibo_to_send!=tag_before)throw std::runtime_error("Setup release leaked into the NFC browser");
+    v.amiibo_open=false;v.amiibo_row=-1;
+    for(unsigned i=0;i<3;++i){tap(s::Tab(i));TypePhysicalField(v,s::Field::Address,"127.0.0.1",tap);TypePhysicalField(v,s::Field::Code,codes[i],tap);}
+    for(unsigned i=0;i<3;++i){tap(s::Tab(i));if(Field(v.address_field)!="127.0.0.1"||Field(v.code_field)!=codes[i])
+        throw std::runtime_error("Physical emulator tab lost its draft");}
+    tap(s::Code);tap(s::Keyboard[41].area);tap(s::Keyboard[42].area);
+    if(Field(v.code_field)!=codes[2]||v.physical_editor.Active())throw std::runtime_error("Keyboard Cancel lost the prior code");
+    const auto capture=[&](const wchar_t* name){
+        Canvas canvas;const auto screen=GetDC(nullptr);const bool ready=canvas.Prepare(screen,854,480);ReleaseDC(nullptr,screen);
+        if(!ready)throw std::runtime_error("Physical setup render fixture failed");
+        DrawPhysicalSetup(v,canvas.dc,L"Offline preview: select a host and enter its connection code.");
+        std::vector<std::uint32_t> pixels(854*480);BITMAPINFO info{};
+        info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);info.bmiHeader.biWidth=854;info.bmiHeader.biHeight=-480;
+        info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;info.bmiHeader.biCompression=BI_RGB;
+        SelectObject(canvas.dc,canvas.old);const auto lines=GetDIBits(canvas.dc,canvas.bitmap,0,480,pixels.data(),&info,DIB_RGB_COLORS);SelectObject(canvas.dc,canvas.bitmap);
+        if(lines!=480)throw std::runtime_error("Physical setup pixels were not rendered");
+        BITMAPFILEHEADER file{};file.bfType=0x4d42;file.bfOffBits=sizeof(file)+sizeof(info.bmiHeader);file.bfSize=file.bfOffBits+DWORD(pixels.size()*4);
+        std::ofstream out(directory/name,std::ios::binary);out.write(reinterpret_cast<const char*>(&file),sizeof(file));
+        out.write(reinterpret_cast<const char*>(&info.bmiHeader),sizeof(info.bmiHeader));
+        out.write(reinterpret_cast<const char*>(pixels.data()),std::streamsize(pixels.size()*4));
+        if(!out)throw std::runtime_error("Could not save physical setup render evidence");
+    };
+    capture(L"physical-connection-preview.bmp");
+    tap(s::Code);capture(L"physical-keyboard-preview.bmp");tap(s::Keyboard[43].area);
+    tap(s::Code);tap(s::Keyboard[41].area);v.linked=true;
+    raw[3]=2;feed();raw[3]=0;feed();
+    if(v.setup||v.physical_editor.Active()||Field(v.code_field)!=codes[2]||v.home_until<=a::Now())
+        throw std::runtime_error("Short HOME did not cancel editing and retain native HOME behavior");
+    v.setup=true;v.linked=false;v.home_until=0;
+    TypePhysicalField(v,s::Field::Code,"bad",tap);
+    const auto invalid_generation=v.connection.load();tap(s::Connect);
+    if(!v.setup||v.connection!=invalid_generation||Field(v.code_field)!="bad"||std::filesystem::exists(v.PairingFor(2)))
+        throw std::runtime_error("Invalid on-pad code was cleared or trusted");
+    TypePhysicalField(v,s::Field::Code,codes[2],tap);
+    const auto before=v.connection.load();tap(s::Connect);
+    if(v.setup||v.connection!=before+1||v.ip!="127.0.0.1"||v.code!=codes[2]||std::filesystem::exists(v.PairingFor(2)))
+        throw std::runtime_error("On-pad Connect failed or trusted a pairing before authentication");
+    // A held setup contact remains swallowed after Connect changes the page.
+    v.physical_setup_contact=true;
+    if(!PhysicalSetupTouch(v,{427,240},false)||v.touch)throw std::runtime_error("Held setup contact leaked after page transition");
+    v.physical_setup_contact=false;v.setup=true;
+    const PairingRecord saved{"127.0.0.1",codes[2]},other{"127.0.0.1",codes[0]};
+    v.saved_hosts[2]=saved;v.saved_hosts[0]=other;
+    if(!v.WritePairing(v.PairingFor(2),saved)||!v.WritePairing(v.PairingFor(0),other))throw std::runtime_error("Physical pairing fixtures could not be saved");
+    tap(s::Disconnect);
+    if(!v.ip.empty()||!v.code.empty()||Field(v.code_field)!=codes[2]||v.ReadPairing(v.PairingFor(2))!=saved)
+        throw std::runtime_error("Disconnect erased the saved profile or kept automatic attempts active");
+    tap(s::Forget);
+    if(v.ReadPairing(v.PairingFor(2))!=saved||!v.physical_forget_confirm)throw std::runtime_error("Forget was not confirmed separately");
+    tap(s::Forget);
+    if(std::filesystem::exists(v.PairingFor(2))||v.ReadPairing(v.PairingFor(0))!=other)
+        throw std::runtime_error("Forget did not isolate the selected emulator");
+    v.pairing=oldPairing;
+    v.saved_hosts={};v.host_drafts={};v.host_tab=0;v.physical_code_reveal=false;
+    v.physical_editor={};v.physical_setup_contact=false;v.setup=true;v.linked=false;
+    SetWindowTextW(v.address_field,L"");SetWindowTextW(v.code_field,L"");
+}
+void DrawPhysicalSetup(View& v,HDC dc,const std::wstring& status){
+    namespace s=doubleshot::setup;
+    constexpr auto ink=RGB(35,65,80),blue=RGB(30,140,200);
+    Gloss(dc,{0,0,854,480},RGB(249,252,254),RGB(217,235,244));
+    const auto font=CreateFontW(-21,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+    const auto old=font?SelectObject(dc,font):nullptr;
+    const auto rect=[](s::Rect r){return RECT{r.left,r.top,r.right,r.bottom};};
+    const auto button=[&](s::Rect area,const std::wstring& text,bool selected=false,bool enabled=true){
+        auto r=rect(area);Gloss(dc,r,selected?RGB(64,171,223):RGB(255,255,255),selected?RGB(28,132,190):RGB(226,238,244));
+        const auto border=CreateSolidBrush(enabled?RGB(126,170,192):RGB(200,210,215));FrameRect(dc,&r,border);DeleteObject(border);
+        const auto saved=SaveDC(dc);SetBkMode(dc,TRANSPARENT);
+        SetTextColor(dc,enabled?(selected?RGB(255,255,255):ink):RGB(165,180,188));
+        DrawTextW(dc,text.c_str(),int(text.size()),&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
+        RestoreDC(dc,saved);
+    };
+    if(const auto icon=LoadIconW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(101)))DrawIconEx(dc,20,16,icon,32,32,0,nullptr,DI_NORMAL);
+    PutText(dc,{62,10,690,54},L"Double Shot - GamePad connection",ink);button(s::Menu,L"Menu");
+    constexpr std::array labels{L"CemuX",L"AzaharX",L"melonDSX"};
+    for(unsigned i=0;i<3;++i)button(s::Tab(i),labels[i],i==v.host_tab);
+    PutText(dc,{20,111,676,137},L"PC address",ink);
+    PutText(dc,{20,183,676,208},L"Pairing code (case-sensitive when using the short code)",ink);
+    const auto field=[&](s::Rect area,s::Field which,HWND edit){
+        auto r=rect(area);const auto value=Field(edit);const bool focus=v.physical_editor.field==which;
+        FillRect(dc,&r,static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+        const auto border=CreateSolidBrush(focus?blue:RGB(126,170,192));FrameRect(dc,&r,border);DeleteObject(border);
+        r.left+=12;r.right-=12;
+        const auto shown=which==s::Field::Code&&!v.physical_code_reveal?std::string(value.size(),'*'):value;
+        PutText(dc,r,value.empty()?L"Tap to enter":std::wstring(shown.begin(),shown.end()),value.empty()?RGB(140,158,169):ink);
+    };
+    field(s::Address,s::Field::Address,v.address_field);field(s::Code,s::Field::Code,v.code_field);
+    button(s::Reveal,v.physical_code_reveal?L"Hide":L"Show");
+    if(v.physical_editor.Active()){
+        for(const auto& key:s::Keyboard){const auto label=v.physical_editor.Label(key);
+            button(key.area,std::wstring(label.begin(),label.end()),key.action==s::Action::Shift&&v.physical_editor.capitals,v.physical_editor.Enabled(key));}
+    }else{
+        button(s::Connect,L"Connect");button(s::Disconnect,L"Disconnect");button(s::Forget,v.physical_forget_confirm?L"Confirm forget":L"Forget pairing");
+        PutText(dc,{20,330,834,408},status,ink);
+        PutText(dc,{20,416,834,442},L"On PC: File > Double Shot Setup for the address and code.",blue);
+        PutText(dc,{20,446,834,474},L"Short HOME: native HOME. Hold HOME 5 seconds: Double Shot.",blue);
+    }
+    if(old)SelectObject(dc,old);if(font)DeleteObject(font);
+}
+#endif
+
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+#include "BlueGamePadMenu.inc"
+#include "GamePadPairing.inc"
+#endif
 struct PairingInvite { unsigned tab{}; PairingRecord record; };
 std::optional<PairingInvite> ReadPairingInvite(const std::filesystem::path& path) {
     std::ifstream file(path,std::ios::binary|std::ios::ate);
@@ -1718,6 +2306,24 @@ LRESULT CALLBACK Window(HWND window,UINT msg,WPARAM w,LPARAM l) {
     auto* view=reinterpret_cast<View*>(GetWindowLongPtrW(window,GWLP_USERDATA));
     if (!view) return DefWindowProcW(window,msg,w,l);
     switch (msg) {
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+    case WM_WINDOWPOSCHANGING:
+        if(view->blue_mode){reinterpret_cast<WINDOWPOS*>(l)->flags&=~SWP_SHOWWINDOW;}
+        return DefWindowProcW(window,msg,w,l);
+    case doubleshot::build::QueryMessage:return doubleshot::build::Revision;
+    case doubleshot::build::RootQueryMessage:return view&&view->blue_mode?
+        doubleshot::build::RootToken(doubleshot::desktop::Root()):0;
+    case doubleshot::menu::WakeMessage:
+        if(w==4)return 0; // Obsolete country wake: installer now owns region setup.
+        view->blue_mode=true;
+        ShowWindow(window,SW_HIDE);
+        view->mic_enabled=false;view->camera_enabled=false;
+        if(w==3){view->blue_lifetime.Own();MaintainBlueMenu(*view);return 0;}
+        if(w==1){ShowGamePadPairing(*view);return 0;}
+        OpenBlueMenu(*view,w==2?1:w==1?2:0);
+        if(w==2){ShowWindow(window,SW_HIDE);PickAmiiboFolder(*view,nfc::Family::Amiibo);return 0;}
+        return 0;
+#endif
     case WM_GETMINMAXINFO: {
         auto* size=reinterpret_cast<MINMAXINFO*>(l);
         size->ptMinTrackSize={640,420}; return 0;
@@ -1747,14 +2353,56 @@ LRESULT CALLBACK Window(HWND window,UINT msg,WPARAM w,LPARAM l) {
             return 0;
         }
         case ToggleMic:
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+            if(view->output.Enabled()&&!(view->output.Read().capabilities&doubleshot::device::Microphone)){view->mic_enabled=false;view->Status(L"Microphone needs accessory-enabled firmware and a paired GamePad. No PC microphone will be substituted.");return 0;}
+#endif
             view->mic_enabled=!view->mic_enabled;
             view->mic_state=view->mic_enabled?1:0;
             CheckMenuItem(GetMenu(window),ToggleMic,MF_BYCOMMAND|(view->mic_enabled?MF_CHECKED:MF_UNCHECKED));
             view->SaveOptions();
             view->Changed(); return 0;
         case RumbleStrength: ShowRumbleStrength(*view); return 0;
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        case PhysicalGamePad: {
+            const auto port=doubleshot::device::ChoosePort(window,(view->output.Read().capabilities&doubleshot::device::IrReadOnlyProbe)!=0);
+            if(port==L"IR-PROBE"){
+                view->Status(view->output.ProbeIr()?L"IR read-only probe started; no application packets or figure writes will be sent.":L"IR probe is unavailable or busy.");return 0;
+            }
+            if(port==L"OFF") {
+                view->blue_usb_paused=true;
+                view->blue_mode=false;view->blue_open=false;view->blue_latched=false;view->blue_autoresume=false;
+                view->output.Stop();RemovePropW(window,L"DoubleShotPhysicalOutput");
+                {std::lock_guard guard(view->mutex);++view->connection;view->ip.clear();}
+                view->linked=false;view->setup=true;view->panel=false;view->overlay_open=false;Layout(*view);ShowWindow(window,SW_SHOW);
+                view->Status(L"GamePad bridge disconnected. Saved address/code retained in the form; emulator's local view can return.");
+            }
+            else if(!port.empty()) {
+                view->blue_usb_paused=false;
+                if(!view->output.Start(port,doubleshot::device::ExecutableDirectory()))view->Status(L"Could not start private GamePad bridge. Check GamePad-bridge.log.");
+                else {
+                    view->blue_mode=true;OpenBlueMenu(*view);
+                    if(view->blue_mode){
+                        for(const auto& p:doubleshot::device::NativePorts())if(p.name==port){
+                            std::wofstream save(doubleshot::desktop::Root()/L"native-adapter.txt");save<<p.identity;
+                        }
+                    }
+                    view->mic_enabled=false;view->camera_enabled=false;
+                    SetPropW(window,L"DoubleShotPhysicalOutput",reinterpret_cast<HANDLE>(1));
+                    SetWindowPos(window,nullptr,0,0,854,480,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+                }
+            }
+            return 0;
+        }
+#endif
 #ifdef CEMUX_ALLY_CAMERA
         case ToggleCamera:
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+            if(view->output.Enabled()){
+                if(!(view->output.Read().capabilities&doubleshot::device::CameraEncoded)){view->camera_enabled=false;view->Status(L"Camera receive needs accessory-enabled firmware and a paired GamePad.");return 0;}
+                view->camera_enabled=!view->camera_enabled;view->camera_state=view->camera_enabled?1:0;
+                view->Status(view->camera_enabled?L"GamePad camera enabled; waiting for the emulator to request a frame.":L"GamePad camera disabled.");view->Changed();return 0;
+            }
+#endif
             view->camera_enabled=!view->camera_enabled;
             view->camera_state=view->camera_enabled?1:0;
             view->SaveOptions();
@@ -1777,6 +2425,11 @@ LRESULT CALLBACK Window(HWND window,UINT msg,WPARAM w,LPARAM l) {
             }
             return 0;
         case ShowConnection:
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+            if(view->output.Enabled()){
+                FinishPhysicalEdit(*view,true);view->physical_code_reveal=view->physical_forget_confirm=false;
+            }
+#endif
             view->setup=!view->setup; view->panel=false; view->overlay_open=false; view->selected=-1;
             EndTouch(*view,true); Layout(*view); SetFocus(window); return 0;
         case ConnectHost: StartLink(*view); return 0;
@@ -1787,7 +2440,7 @@ LRESULT CALLBACK Window(HWND window,UINT msg,WPARAM w,LPARAM l) {
 #ifdef DOUBLE_SHOT_AZAHAR
             if (view->host_tab<view->saved_hosts.size()) {
                 const auto tab=view->host_tab;
-                const auto record=view->PairingFor(tab==1);
+                const auto record=view->PairingFor(tab);
                 bool current=false;
                 PairingRecord forgotten;
                 {
@@ -1803,7 +2456,7 @@ LRESULT CALLBACK Window(HWND window,UINT msg,WPARAM w,LPARAM l) {
                 if (!forgotten.ip.empty() && view->ReadPairing(view->pairing)==forgotten)
                     DeleteFileW(view->pairing.c_str());
                 if (!view->legacy_pairing.empty() && view->legacy_pairing!=view->pairing) {
-                    DeleteFileW(View::PairingFor(view->legacy_pairing,tab==1).c_str());
+                    DeleteFileW(View::PairingFor(view->legacy_pairing,tab).c_str());
                     if (!forgotten.ip.empty() && view->ReadPairing(view->legacy_pairing)==forgotten)
                         DeleteFileW(view->legacy_pairing.c_str());
                 }
@@ -1824,6 +2477,7 @@ LRESULT CALLBACK Window(HWND window,UINT msg,WPARAM w,LPARAM l) {
 #ifdef DOUBLE_SHOT_AZAHAR
             DeleteFileW(view->PairingFor(false).c_str());
             DeleteFileW(view->PairingFor(true).c_str());
+            DeleteFileW(view->PairingFor(2u).c_str());
 #endif
             if (!view->legacy_pairing.empty() && view->pairing!=view->legacy_pairing)
                 DeleteFileW(view->legacy_pairing.c_str());
@@ -1848,7 +2502,7 @@ LRESULT CALLBACK Window(HWND window,UINT msg,WPARAM w,LPARAM l) {
         case SwapFaceButtons:
         case SwapXY: {
             const bool for_azahar=view->EditsAzaharBindings();
-            if (!view->CanEditBindings() || (LOWORD(w)==SwapXY && !for_azahar)) return 0;
+            if (!view->CanEditBindings()) return 0;
             const bool raw=view->pad_state.raw;
             const unsigned first=LOWORD(w)==SwapXY?2:0;
             {
@@ -1860,6 +2514,9 @@ LRESULT CALLBACK Window(HWND window,UINT msg,WPARAM w,LPARAM l) {
         }
         case ToggleMotion:
             view->motion_enabled=!view->motion_enabled;
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+            if(view->motion_enabled)view->physical_neutral.Reset();
+#endif
             CheckMenuItem(GetMenu(window),ToggleMotion,MF_BYCOMMAND|(view->motion_enabled?MF_CHECKED:MF_UNCHECKED));
             view->Changed(); return 0;
         case ToggleRumble:
@@ -1881,9 +2538,43 @@ LRESULT CALLBACK Window(HWND window,UINT msg,WPARAM w,LPARAM l) {
         }
         break;
     case WM_TIMER:
-        if (w==1) { UpdateControls(*view); return 0; }
+        if(w==2&&view->blue_fixture){
+            const auto elapsed=GetTickCount64()-view->blue_test_started;
+            if(view->linked&&!view->blue_retried&&elapsed>=6000&&view->blue_selected>=0){
+                view->blue_retried=true;SelectBlueHost(*view,unsigned(view->blue_selected));
+            }
+            if(elapsed>=18000){
+                const auto expected=a::Env("DOUBLE_SHOT_PRIVATE_EXPECT_HOST");
+                const unsigned index=expected=="AzaharX"?1:expected=="melonDSX"?2:0;
+                bool frame=false;{std::lock_guard guard(view->mutex);frame=bool(view->pixels);}
+                const bool slots=index==2||(view->figure_write_caps&nfc::Skylanders16);
+                const bool ok=view->linked&&view->blue_selected==int(index)&&view->blue_auth_count>=2&&frame&&slots&&view->capture_demand_updates>0&&
+                    view->azahar==(index>0)&&view->melonds==(index==2);
+                std::ofstream report(view->blue_test_report);
+                report<<"passed="<<ok<<"\nhost="<<expected<<"\nauthenticated_sessions="<<view->blue_auth_count
+                    <<"\nframe="<<frame<<"\nreconnect="<<view->blue_retried<<"\n";
+                report<<"selected="<<view->blue_selected<<"\nregistrations="<<bool(view->blue_hosts[0])<<bool(view->blue_hosts[1])<<bool(view->blue_hosts[2])<<"\n";
+                report<<"accessory_demand_updates="<<view->capture_demand_updates<<"\n";
+                report<<"figure_capabilities="<<view->figure_write_caps<<"\nskylanders_slots="<<(slots&&index!=2?16:0)<<"\n";
+                {std::lock_guard guard(view->mutex);report<<"status="<<std::string(view->status.begin(),view->status.end())<<"\n";}
+                report.close();KillTimer(window,2);SendMessageW(window,WM_CLOSE,0,0);
+            }
+            return 0;
+        }
+        if (w==1) {
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+            MaintainBlueMenu(*view);
+#endif
+            UpdateControls(*view);
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+            PublishDeviceView(*view);
+#endif
+            return 0; }
         break;
     case WM_KEYDOWN:
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        if(w==VK_ESCAPE&&view->blue_mode){OpenBlueMenu(*view);return 0;}
+#endif
         if (w==VK_F1 && !(l&(1ll<<30))) { SendMessageW(window,WM_COMMAND,ShowControls,0); return 0; }
         if constexpr (Overlay) if (w==VK_ESCAPE) {
             if (view->amiibo_open) { view->amiibo_open=false; view->amiibo_row=-1; view->Changed(); return 0; }
@@ -1969,12 +2660,13 @@ LRESULT CALLBACK Window(HWND window,UINT msg,WPARAM w,LPARAM l) {
         return 0;
 #endif
     case Paired:
+        if(view->connection==w&&view->blue_fixture)++view->blue_auth_count;
         if (view->connection==w) {
 #ifdef DOUBLE_SHOT_AZAHAR
-            if (!view->setup) view->host_tab=l==1?1:0;
+            if (!view->setup) view->host_tab=static_cast<unsigned>(l);
             if (view->panel) { view->selected=-1; Layout(*view); }
 #endif
-            view->SavePairing(l==1);
+            view->SavePairing(static_cast<unsigned>(l));
         }
         return 0;
 #ifdef CEMUX_ALLY_DOUBLE_SHOT_TUNED
@@ -2008,6 +2700,12 @@ LRESULT CALLBACK Window(HWND window,UINT msg,WPARAM w,LPARAM l) {
         const auto background=CreateSolidBrush(Overlay && !view->setup && !view->panel?RGB(0,0,0):RGB(16,24,33));
         FillRect(dc,&r,background); DeleteObject(background);
         bool has_video=false;
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        if(BlueVisible(*view)){
+            static Canvas blue;blue.Prepare(dc,854,480);DrawBlueMenu(*view,blue.dc);
+            StretchBlt(dc,0,0,r.right,r.bottom,blue.dc,0,0,854,480,SRCCOPY);
+        }else
+#endif
         if (view->setup) {
             const LONG left=std::max(16L,(r.right-480)/2);
             const auto title=CreateFontW(29,0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
@@ -2030,7 +2728,8 @@ LRESULT CALLBACK Window(HWND window,UINT msg,WPARAM w,LPARAM l) {
             std::wstring statusLine;
             bool motion;
             { std::lock_guard lock(view->mutex); frame=view->pixels; statusLine=view->status; motion=view->pad_state.sensor_sample; }
-            has_video=frame && PaintFrame(dc,r,*frame,view->azahar);
+            if(view->blue_mode&&view->amiibo_open)Gloss(dc,r,RGB(8,77,151),RGB(4,32,86));
+            else has_video=frame && PaintFrame(dc,r,*frame,view->azahar);
             if constexpr (Overlay) {
                 if (!has_video) PutText(dc,{24,r.bottom/2,r.right-24,r.bottom/2+30},statusLine,RGB(217,241,252));
                 PaintOverlay(*view,dc,r,statusLine);
@@ -2044,7 +2743,13 @@ LRESULT CALLBACK Window(HWND window,UINT msg,WPARAM w,LPARAM l) {
         if (BitBlt(target,0,0,r.right,r.bottom,dc,0,0,SRCCOPY) && has_video) ++view->presents;
         EndPaint(window,&ps); return 0;
     }
-    case WM_CLOSE: view->SaveOptions(); view->stop=true; DestroyWindow(window); return 0;
+    case WM_CLOSE:
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        view->stop=true;
+        if(IsWindow(view->pair_dialog))DestroyWindow(view->pair_dialog);
+        if(view->blue_mode){view->blue_usb_paused=true;view->output.Capture(0);}
+#endif
+        view->SaveOptions(); view->stop=true; DestroyWindow(window); return 0;
     case WM_DESTROY: PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(window,msg,w,l);
@@ -2062,6 +2767,10 @@ struct Input {
         std::uint32_t extra_buttons=0;
         bool touch=false, motion_available=false;
         std::array<int,4> axes{};
+        bool physical_setup=false;
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        physical_setup=view.output.Enabled()&&(view.setup||(view.blue_mode&&(view.blue_open||view.amiibo_open)));
+#endif
         if (check) {
             const auto phase=ms%2000;
             const bool native_home_check=a::Env("CEMUX_ALLY_BIND")=="127.0.0.1" &&
@@ -2103,15 +2812,14 @@ struct Input {
                     extra_buttons=command=="HOME"?gamepad::link_buttons::Bit(gamepad::link_buttons::DigitalHome):0;
                 }
             }
-        } else if (view.active && !view.panel && !view.overlay_open &&
+        } else if (!physical_setup && view.active && !view.panel && !view.overlay_open &&
                    (!view.setup || (view.linked && view.azahar))) {
             bool controller=false;
             {
                 std::lock_guard lock(view.mutex);
                 controller=view.pad_state.connected;
                 if constexpr (HostProfile) {
-                    const auto& layout=view.azahar?view.Bindings(view.pad_state.raw,true):
-                        view.pad_state.raw?ctl::RawDefault:ctl::Default;
+                    const auto& layout=view.Bindings(view.pad_state.raw,view.azahar);
                     buttons=ctl::Map(view.pad_state.buttons,layout);
                     if (!view.pad_state.raw) extra_buttons=view.pad_state.buttons;
                 } else
@@ -2138,6 +2846,13 @@ struct Input {
         ctl::PackMotion(raw.data(),motion);
 #ifdef DOUBLE_SHOT_AZAHAR
         gamepad::link_state::Write(raw.data(),motion_available);
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        if((view.blue_mode&&(view.output.Enabled()||view.blue_fixture))||
+            (check&&a::Env("DOUBLE_SHOT_NATIVE_HOME_CHECK")=="1"))raw[gamepad::link_state::Offset+3]|=4;
+        if(view.blue_mode&&view.output.Enabled())raw[gamepad::link_state::Offset+3]|=8;
+        if(view.blue_mode&&view.output.Enabled()&&(view.output.Read().capabilities&doubleshot::device::NativeIr))raw[gamepad::link_state::Offset+3]|=16;
+        if(view.blue_mode&&view.output.Enabled()&&(view.output.Read().capabilities&doubleshot::device::PhysicalNfcWrite))raw[gamepad::link_state::Offset+3]|=32;
+#endif
 #endif
         if constexpr (HostProfile) gamepad::link_buttons::Write(raw.data(),extra_buttons);
         if (buttons&0x00040000u) raw[80]|=0x80;
@@ -2152,6 +2867,15 @@ struct Input {
         return raw;
     }
 };
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+void WritePhysicalTestRecord(View& view,std::ostream& out){
+    Input input;const auto report=input.Poll(view,false,0,0);
+    out.write(reinterpret_cast<const char*>(report.data()),report.size());
+}
+void WritePhysicalTestReport(View& view,const std::filesystem::path& path){
+    std::ofstream out(path,std::ios::binary);WritePhysicalTestRecord(view,out);
+}
+#endif
 #ifdef DOUBLE_SHOT_AZAHAR
 bool AzaharMappingSelfTest(View& view) {
     const auto scratch=std::filesystem::temp_directory_path()/
@@ -2166,7 +2890,7 @@ bool AzaharMappingSelfTest(View& view) {
     const POINT bind{(row.left+row.right)/2,(row.top+row.bottom)/2};
     view.azahar=false;
     PointerAt(view,bind,true);
-    if (view.selected>=0) return false;
+    if (view.selected!=0) return false;
     view.azahar=true;
     PointerAt(view,bind,true);
     if (view.selected!=0) return false;
@@ -2206,6 +2930,54 @@ bool AzaharMappingSelfTest(View& view) {
     view.azahar=false;
     std::filesystem::remove(view.BindingsPath(true,true));
     std::filesystem::remove(scratch);
+    return true;
+}
+#endif
+
+#ifdef DOUBLE_SHOT_AZAHAR
+bool CemuMappingSelfTest(View& view) {
+    const auto scratch=std::filesystem::temp_directory_path()/
+        (L"Double-Shot-Cemu-mapping-"+std::to_wstring(a::Now()));
+    std::filesystem::create_directory(scratch);
+    view.preferences=scratch/L"GamePad-Link-controls.txt";
+    view.azahar=false;view.melonds=false;view.host_tab=0;
+    view.setup=false;view.panel=true;view.overlay_open=false;view.linked=true;view.active=true;
+    view.raw_bindings=ctl::RawDefault;view.bindings=ctl::Default;
+    const auto azahar=view.azahar_raw_bindings,melonds=view.melonds_raw_bindings;
+    view.pad_state={};view.pad_state.connected=true;view.pad_state.raw=true;
+    SendMessageW(view.window,WM_COMMAND,SwapFaceButtons,0);
+    SendMessageW(view.window,WM_COMMAND,SwapXY,0);
+    if(view.raw_bindings[1]!=ctl::RawDefault[0]||view.raw_bindings[2]!=ctl::RawDefault[3])return false;
+    RECT bounds{};GetClientRect(view.window,&bounds);
+    const auto row=ControlRow(bounds,4);
+    PointerAt(view,{row.left+8,row.top+8},true);
+    if(view.selected!=4)return false;
+    view.pad_state.buttons=1u<<7;CaptureBinding(view,view.pad_state);
+    if(view.selected>=0||view.raw_bindings[4]!=7)return false;
+    view.pad_state.buttons=(1u<<7)|(1u<<ctl::RawDefault[0]);
+    view.panel=false;view.touch=true;view.x=3975;view.y=401;
+    const auto packet=Input{}.Poll(view,false,1,0);
+    if(packet[2]!=0x40||packet[3]!=0x20||!(packet[37]&0x40))return false;
+    if(view.azahar_raw_bindings!=azahar||view.melonds_raw_bindings!=melonds)return false;
+    View reload;reload.preferences=view.preferences;reload.LoadBindings(true);
+    if(reload.raw_bindings!=view.raw_bindings)return false;
+    if(const auto file=a::Env("DOUBLE_SHOT_CEMU_MAPPING_TEST_REPORT");!file.empty()) {
+        std::ofstream out(std::filesystem::u8path(file),std::ios::binary);
+        out.write(reinterpret_cast<const char*>(packet.data()),packet.size());if(!out)return false;
+    }
+    view.pad_state.raw=false;view.pad_state.buttons=0;view.bindings=ctl::Default;view.panel=true;
+    SendMessageW(view.window,WM_COMMAND,SwapFaceButtons,0);
+    SendMessageW(view.window,WM_COMMAND,SwapXY,0);
+    if(view.bindings[1]!=ctl::Default[0]||view.bindings[2]!=ctl::Default[3])return false;
+    const auto standard_row=ControlRow(bounds,5);
+    PointerAt(view,{standard_row.left+8,standard_row.top+8},true);
+    view.pad_state.buttons=1;CaptureBinding(view,view.pad_state);
+    view.panel=false;
+    const auto standard_packet=Input{}.Poll(view,false,1,0);
+    reload.LoadBindings(false);
+    if(view.selected>=0||standard_packet[2]||standard_packet[3]!=0x10||reload.bindings!=view.bindings)return false;
+    view.pad_state.raw=true;view.pad_state.buttons=(1u<<7)|(1u<<ctl::RawDefault[0]);
+    view.touch=true;view.x=3975;view.y=401;
     return true;
 }
 #endif
@@ -2447,6 +3219,7 @@ struct Metrics {
     HRESULT camera_error_code{};
 #endif
     unsigned sessions{},video{},changes{},audio{},nonzero{},rumble{},played{},dropped{},inputs{},rtts{},auth_fail{};
+    unsigned audio_underruns{},audio_prerolls{},audio_max_queued{};
     unsigned bottom_frames{},bottom_changed{},bottom_nonblank{};
     unsigned stream_idle{},stream_active{};
     std::uint64_t rtt_sum{},rtt_max{},reconnect_us{},first_video_us{};
@@ -2454,6 +3227,11 @@ struct Metrics {
     unsigned video_gaps{},dark_frames{},presents{},motor_requests{},motor_failures{};
     unsigned delayed_pongs{},unmatched_pongs{},send_stalls{},receive_timeouts{};
     unsigned decode_queue_resets{},decoder_test_stalls{},decoder_failures{};
+    unsigned local_raw_frames{},coded_video_frames{},physical_camera_received{},physical_camera_decoded{},pc_camera_starts{};
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+    unsigned nfc_demands{},nfc_starts{},nfc_cancels{},nfc_read_errors{},nfc_last_error{},nfc_forwarded{},nfc_accepted{};
+    unsigned physical_camera_requests{},physical_camera_capture_ticks{},physical_camera_invalid{},physical_camera_needs_profile{},physical_camera_decode_errors{};
+#endif
     int sensors{};
     std::array<unsigned,2> video_leg{},audio_leg{};
     void Write(const std::filesystem::path& path) const {
@@ -2465,6 +3243,7 @@ struct Metrics {
          <<"\naudio_packets="<<audio<<"\nnonzero_audio_packets="<<nonzero
          <<"\nfirst_audio_packets="<<audio_leg[0]<<"\nreconnected_audio_packets="<<audio_leg[1]
          <<"\nrumble_packets="<<rumble<<"\naudio_submitted="<<played<<"\naudio_dropped="<<dropped
+         <<"\naudio_underruns="<<audio_underruns<<"\naudio_prerolls="<<audio_prerolls<<"\naudio_max_queued="<<audio_max_queued
          <<"\ninputs="<<inputs<<"\nrtt_samples="<<rtts<<"\nrtt_avg_us="<<(rtts?rtt_sum/rtts:0)
          <<"\nrtt_max_us="<<rtt_max<<"\nfirst_video_us="<<first_video_us<<"\nreconnect_us="<<reconnect_us
          <<"\nvideo_gap_max_us="<<video_max_gap<<"\nvideo_gaps_over_80ms="<<video_gaps
@@ -2473,10 +3252,21 @@ struct Metrics {
          <<"\nsend_stalls="<<send_stalls<<"\nreceive_timeouts="<<receive_timeouts
          <<"\ndecode_queue_resets="<<decode_queue_resets<<"\ndecoder_test_stalls="<<decoder_test_stalls
          <<"\ndecoder_failures="<<decoder_failures
+         <<"\nlocal_raw_frames="<<local_raw_frames
+         <<"\ncoded_video_frames="<<coded_video_frames
+         <<"\nphysical_camera_received="<<physical_camera_received<<"\nphysical_camera_decoded="<<physical_camera_decoded<<"\npc_camera_starts="<<pc_camera_starts
          <<"\nrumble_requests="<<motor_requests<<"\nrumble_failures="<<motor_failures
          <<"\nsensor_state="<<sensors<<"\nauth_failures="<<auth_fail
          <<"\nmic_sent="<<mic_sent<<"\nmic_dropped="<<mic_dropped<<"\nmic_peak="<<mic_peak<<"\nmic_error="<<mic_error
          <<"\namiibo_reply="<<amiibo_reply<<"\namiibo_placements="<<amiibo_placements<<'\n';
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        f<<"physical_nfc_demand_messages="<<nfc_demands<<"\nphysical_nfc_scans_started="<<nfc_starts
+         <<"\nphysical_nfc_cancels="<<nfc_cancels<<"\nphysical_nfc_read_errors="<<nfc_read_errors<<"\nphysical_nfc_last_error="<<nfc_last_error
+         <<"\nphysical_nfc_forwarded="<<nfc_forwarded<<"\nphysical_nfc_accepted="<<nfc_accepted<<'\n';
+        f<<"physical_camera_request_renewals="<<physical_camera_requests<<"\nphysical_camera_capture_ticks="<<physical_camera_capture_ticks
+         <<"\nphysical_camera_invalid_frames="<<physical_camera_invalid<<"\nphysical_camera_needs_profile="<<physical_camera_needs_profile
+         <<"\nphysical_camera_decode_errors="<<physical_camera_decode_errors<<'\n';
+#endif
 #ifdef CEMUX_ALLY_CAMERA
         f<<"camera_frames_sent="<<camera_frames<<"\ncamera_error="<<camera_error<<"\ncamera_error_code="<<camera_error_code<<'\n';
 #endif
@@ -2619,6 +3409,12 @@ void Receive(View& view,const std::string& ip,a::Key key,const std::filesystem::
 #endif
     const bool decode_test=diagnostic && ip=="127.0.0.1" && a::Env("CEMUX_ALLY_DECODER_CHECK")=="1";
     const bool mic_test=diagnostic && ip=="127.0.0.1" && a::Env("CEMUX_ALLY_MIC_CHECK")=="1";
+    const auto collectAudio=[&](const std::unique_ptr<Audio>& audio) {
+        if (!audio) return;
+        m.played+=audio->written;m.dropped+=audio->dropped;
+        m.audio_underruns+=audio->underruns;m.audio_prerolls+=audio->prerolls;
+        m.audio_max_queued=std::max(m.audio_max_queued,audio->max_queued);
+    };
     const auto collectMic=[&](const std::unique_ptr<Microphone>& mic) {
         if (!mic) return;
         m.mic_sent+=mic->sent; m.mic_dropped+=mic->dropped; m.mic_peak=std::max(m.mic_peak,mic->peak);
@@ -2628,6 +3424,9 @@ void Receive(View& view,const std::string& ip,a::Key key,const std::filesystem::
     std::uint64_t next_screenshot=30000000;
     unsigned screenshot_index=0;
     const auto finished=[&]{return view.stop || view.connection!=generation ||
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        !view.output.LinkReady() ||
+#endif
         (diagnostic && a::Now()-started>seconds*1000000ull);};
     std::uint64_t disconnected=0;
     std::vector<PairingRecord> candidates{{ip,code}};
@@ -2692,24 +3491,25 @@ void Receive(View& view,const std::string& ip,a::Key key,const std::filesystem::
         bool got_video=false;
         bool media_active=true, media_state_known=false;
         bool remembered=false;
-        const auto remember=[&](bool is_azahar) {
+        const auto remember=[&](unsigned is_azahar) {
             if (remembered || !view.window || view.connection!=generation) return;
             {
                 std::lock_guard guard(view.mutex);
                 if (view.connection!=generation) return;
                 view.ip=target.ip; view.code=target.code;
 #ifdef DOUBLE_SHOT_AZAHAR
-                view.saved_hosts[is_azahar?1:0]=target;
+                view.saved_hosts[is_azahar]=target;
 #endif
             }
             remembered=true;
-            PostMessageW(view.window,Paired,generation,is_azahar?1:0);
+            PostMessageW(view.window,Paired,generation,is_azahar);
         };
 #ifdef DOUBLE_SHOT_AZAHAR
         struct BottomDecoder {
             DECOMPRESSOR_HANDLE handle{};
             ~BottomDecoder(){if(handle) CloseDecompressor(handle);}
         } bottom;
+        std::uint64_t previous_bottom_time=0;
 #endif
 #ifdef CEMUX_ALLY_CAMERA
         bool camera_offered=false,camera_wanted=false;
@@ -2720,7 +3520,35 @@ void Receive(View& view,const std::string& ip,a::Key key,const std::filesystem::
 #endif
         std::unique_ptr<Audio> audio;
         std::unique_ptr<Microphone> microphone;
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        doubleshot::capture::Demand capture_demand;
+        doubleshot::nfc::Demand nfc_demand;bool physical_placement=false;
+        bool ir_host=false,ir_lease=false;std::uint64_t ir_lease_until{},ir_status_due{};
+        unsigned ir_net_id{},ir_ipc_id{};
+        std::array<std::uint8_t,2> last_ir_state{255,255};
+        unsigned physical_generation{},write_net_id{},write_ipc_id{},last_write_net_id{};
+        std::uint64_t write_deadline{};
+        doubleshot::physical_nfc::Tag physical_current{},physical_updated{};
+        const auto writeReply=[&](unsigned id,unsigned error){
+            std::array<std::uint8_t,6> body{};doubleshot::accessory::Put32(body.data(),id);Put16(body.data()+4,error);
+            return peer.Queue(a::Type::PhysicalAmiiboWritten,a::SignedFigure(attempt_key,nonce,a::Type::PhysicalAmiiboWritten,body));
+        };
+        const auto irReply=[&](unsigned id,unsigned error,std::span<const std::uint8_t> bytes){
+            if(bytes.size()>520)return false;a::Bytes body(8+bytes.size());
+            doubleshot::accessory::Put32(body.data(),id);Put16(body.data()+4,error);Put16(body.data()+6,unsigned(bytes.size()));
+            std::copy(bytes.begin(),bytes.end(),body.begin()+8);return peer.Queue(a::Type::IrReply,body);
+        };
+#endif
+        bool physical_mic_active=false;
         std::unique_ptr<VideoWorker> video;
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        doubleshot::local_frame::Reader local_frames;
+        std::vector<std::uint8_t> local_picture;
+        std::uint64_t previous_local=0;
+        doubleshot::camera::Decoder physical_camera;
+        bool physical_camera_seen=false;
+        std::unique_ptr<cam::Frame> physical_camera_pending;
+#endif
         const bool was_open=peer.Open();
         while (peer.Open() && !finished()) {
             const auto now=a::Now();
@@ -2757,7 +3585,15 @@ void Receive(View& view,const std::string& ip,a::Key key,const std::filesystem::
                         remember(false);
 #endif
                     }
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+                    audio=std::make_unique<Audio>(false,!view.output.Enabled());
+                    if(view.output.Enabled()&&peer.SameComputer())local_frames.Start(nonce);
+#else
                     audio=std::make_unique<Audio>();
+#endif
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+                    if(!view.output.Enabled())
+#endif
                     video=std::make_unique<VideoWorker>(view,m,generation,m.sessions==1?0u:1u,connected,disconnected,decode_test);
                     view.Status(L"Connected. Waiting for GamePad video...");
                     return true;
@@ -2765,10 +3601,17 @@ void Receive(View& view,const std::string& ip,a::Key key,const std::filesystem::
                 const auto leg=m.sessions==1?0u:1u;
 #ifdef DOUBLE_SHOT_AZAHAR
                 if (type==a::Type::HostMode) {
-                    if (got_video || p[0]!=a::AzaharHostMode) return false;
+                    if (got_video || (p[0]!=a::AzaharHostMode && p[0]!=2)) return false;
                     view.azahar=true;
-                    remember(true);
-                    view.Status(L"Connected to AzaharX. Waiting for the 3DS bottom screen...");
+                    view.melonds=p[0]==2;
+                    collectAudio(audio);
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+                    audio=std::make_unique<Audio>(true,!view.output.Enabled());
+#else
+                    audio=std::make_unique<Audio>(true);
+#endif
+                    remember(p[0]);
+                    view.Status(view.melonds?L"Connected to melonDSX. Waiting for the DS bottom screen...":L"Connected to AzaharX. Waiting for the 3DS bottom screen...");
                     return true;
                 }
                 if (type==a::Type::StreamState) {
@@ -2776,18 +3619,27 @@ void Receive(View& view,const std::string& ip,a::Key key,const std::filesystem::
                     media_state_known=true;
                     media_active=p[0]!=0;
                     if (!media_active) {
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+                        if(view.output.Enabled())view.output.AudioStop();
+#endif
                         ++m.stream_idle;
                         got_video=false;
-                        audio.reset(); video.reset();
+                        collectAudio(audio);audio.reset(); video.reset();
                         collectMic(microphone); microphone.reset();
                         view.mic_state=view.mic_enabled?1:0;
                         {std::lock_guard guard(view.mutex); view.pixels.reset();}
                         if (view.window) PostMessageW(view.window,StreamIdle,generation,0);
-                        view.Status(L"Connected to AzaharX. Waiting for software...");
+                        view.Status(view.melonds?L"Connected to melonDSX. Waiting for software...":L"Connected to AzaharX. Waiting for software...");
                     } else {
                         ++m.stream_active;
-                        if (!audio) audio=std::make_unique<Audio>();
-                        view.Status(L"Connected to AzaharX. Waiting for the 3DS bottom screen...");
+                        if (!audio) {
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+                            audio=std::make_unique<Audio>(true,!view.output.Enabled());
+#else
+                            audio=std::make_unique<Audio>(true);
+#endif
+                        }
+                        view.Status(view.melonds?L"Connected to melonDSX. Waiting for the DS bottom screen...":L"Connected to AzaharX. Waiting for the 3DS bottom screen...");
                     }
                     return true;
                 }
@@ -2806,8 +3658,19 @@ void Receive(View& view,const std::string& ip,a::Key key,const std::filesystem::
                     }
                     ++m.video; ++m.video_leg[leg];
                     ++m.bottom_frames;
-                    if (diagnostic) {
-                        const auto previous = view.pixels;
+                    const auto frame_time=a::Now();
+                    if(previous_bottom_time){
+                        m.video_max_gap=std::max(m.video_max_gap,frame_time-previous_bottom_time);
+                        m.video_gaps+=frame_time-previous_bottom_time>80000;
+                    }
+                    previous_bottom_time=frame_time;
+                    if(m.video_leg[leg]==1){
+                        if(!leg)m.first_video_us=frame_time-connected;
+                        else if(disconnected)m.reconnect_us=frame_time-disconnected;
+                    }
+                    if (!report.empty()) {
+                        std::shared_ptr<const std::vector<std::uint32_t>> previous;
+                        {std::lock_guard guard(view.mutex);previous=view.pixels;}
                         if (!previous || *previous != *pixels) ++m.bottom_changed;
                         if (std::ranges::any_of(*pixels,[](auto pixel){return (pixel&0x00ffffffu)!=0;}))
                             ++m.bottom_nonblank;
@@ -2821,14 +3684,27 @@ void Receive(View& view,const std::string& ip,a::Key key,const std::filesystem::
                 }
 #endif
 #ifdef CEMUX_ALLY_CAMERA
+                if(type==a::Type::MicWant){
+                    if(p[0]>1)return false;
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+                    if(view.blue_mode)++view.capture_demand_updates;
+                    if(view.blue_mode&&view.output.Enabled())capture_demand.Microphone(p[0]!=0,a::Now());
+#endif
+                    return true;
+                }
                 if (type==a::Type::CameraWant) {
                     if (p[0]>1) return false;
                     if (camera_offered) camera_wanted=p[0]!=0;
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+                    if(view.blue_mode&&p[0])++m.physical_camera_requests;
+                    if(view.blue_mode&&view.output.Enabled())capture_demand.Camera(camera_wanted,a::Now());
+#endif
                     return true;
                 }
 #endif
                 if (type==a::Type::Video) {
                     if (media_state_known && !media_active) return true;
+                    ++m.coded_video_frames;
                     if (!video) video=std::make_unique<VideoWorker>(view,m,generation,leg,connected,disconnected,decode_test);
                     remember(false);
                     const auto sequence=a::Get64(p.data());
@@ -2842,6 +3718,9 @@ void Receive(View& view,const std::string& ip,a::Key key,const std::filesystem::
                     ++m.audio; ++m.audio_leg[leg];
                     m.nonzero+=std::any_of(p.begin()+1,p.end(),[](auto b){return b!=0;});
                     m.rumble+=p[0]!=0;
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+                    if(view.output.Enabled())view.output.Audio(p.subspan(1));else
+#endif
                     audio->Write(p.subspan(1));
                     if (!diagnostic) view.rumble_until=p[0]?a::Now()+90000:0;
                     return true;
@@ -2854,7 +3733,7 @@ void Receive(View& view,const std::string& ip,a::Key key,const std::filesystem::
                     ++m.rtts; m.rtt_sum+=rtt; m.rtt_max=std::max(rtt,m.rtt_max);
                     if (view.window) {
                         const auto mic=view.mic_state.load();
-                        const auto connected_to=view.azahar?L"Connected to AzaharX":L"Connected";
+                        const auto connected_to=view.melonds?L"Connected to melonDSX":view.azahar?L"Connected to AzaharX":L"Connected";
                         if (!view.azahar || got_video) view.Status(connected_to+std::wstring(L"  |  RTT ")+std::to_wstring(rtt/1000)+L" ms (avg "+
                             std::to_wstring(m.rtt_sum/m.rtts/1000)+L", peak "+std::to_wstring(m.rtt_max/1000)+L")"+
                             (mic==2?L"  |  MIC LIVE":mic<0?L"  |  MIC unavailable":mic?L"  |  MIC starting":L""));
@@ -2900,9 +3779,54 @@ void Receive(View& view,const std::string& ip,a::Key key,const std::filesystem::
                     }
                     return true;
                 }
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+                if(type==a::Type::PhysicalAmiiboWrite){
+                    namespace acc=doubleshot::accessory;
+                    if(!a::VerifyFigure(attempt_key,nonce,type,p))return false;
+                    const auto id=acc::Le32(p.data()),generation=acc::Le32(p.data()+4);
+                    if(!id||id<=last_write_net_id)return false;last_write_net_id=id;
+                    if(write_net_id)return writeReply(id,acc::Busy);
+                    const auto before=p.subspan(8,532),after=p.subspan(540,532);
+                    if(!view.blue_mode||!view.output.Enabled()||!physical_generation||generation!=physical_generation||
+                        !std::equal(before.begin(),before.end(),physical_current.begin())||!doubleshot::physical_nfc::Update(before,after))return writeReply(id,acc::NotReady);
+                    try{
+                        const auto path=doubleshot::desktop::Root()/L"physical-nfc-backups"/
+                            (std::to_wstring(GetTickCount64())+L"-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(id)+L".bin");
+                        if(!doubleshot::desktop::AtomicWrite(path,reinterpret_cast<const char*>(before.data()),before.size()))return writeReply(id,acc::NotReady);
+                    }catch(...){return writeReply(id,acc::NotReady);}
+                    std::copy(after.begin(),after.end(),physical_updated.begin());
+                    write_ipc_id=view.output.BeginPhysicalWrite(physical_current,physical_updated);
+                    if(!write_ipc_id)return writeReply(id,acc::Busy);
+                    write_net_id=id;write_deadline=a::Now()+50'000'000;return true;
+                }
+                if(type==a::Type::IrLease){
+                    if(p[0]>1)return false;
+                    // This message is also the host's protocol offer. An old
+                    // host never receives an unsolicited new message type.
+                    ir_host=true;ir_lease=p[0]!=0;ir_lease_until=a::Now()+600'000;return true;
+                }
+                if(type==a::Type::IrRequest){
+                    const auto id=doubleshot::accessory::Le32(p.data()),n=doubleshot::accessory::Le16(p.data()+4);
+                    if(!ir_host||!id||n+6!=p.size()||!doubleshot::ir_transport::Request(p.data()+6,n))return false;
+                    if(ir_net_id)return irReply(id,doubleshot::accessory::Busy,{});
+                    if(!view.blue_mode||!view.output.Enabled())return irReply(id,doubleshot::accessory::NotReady,{});
+                    ir_ipc_id=view.output.BeginNativeIr(p.subspan(6));
+                    if(!ir_ipc_id)return irReply(id,doubleshot::accessory::Busy,{});
+                    ir_net_id=id;return true;
+                }
+                if(type==a::Type::NfcWant){
+                    if(!view.blue_mode||!view.output.Enabled()||p[0]>1)return false;
+                    const auto id=std::uint32_t(p[1])|(std::uint32_t(p[2])<<8)|(std::uint32_t(p[3])<<16)|(std::uint32_t(p[4])<<24);
+                    ++m.nfc_demands;nfc_demand.Observe(p[0]!=0,id,a::Now());return true;
+                }
+#endif
                 if constexpr (AmiiboPicker) if (type==a::Type::AmiiboResult) {
                     if (p[0]<1 || p[0]>static_cast<std::uint8_t>(nfc::Result::Removed)) return false;
                     if (amiibo_expiry) {
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+                        if(physical_placement){m.nfc_accepted+=p[0]==int(nfc::Result::Scanned);nfc_demand.Placement(p[0]==int(nfc::Result::Scanned),a::Now());physical_placement=false;}
+                        else if(p[0]==int(nfc::Result::Scanned))nfc_demand.Digital();
+#endif
                         if (p[0]==int(nfc::Result::Scanned) || p[0]==int(nfc::Result::Removed)) {
                             if (offered_move_from) {
                                 auto& mounts=writable_mounts[offered_family];
@@ -2930,6 +3854,30 @@ void Receive(View& view,const std::string& ip,a::Key key,const std::filesystem::
                 }
                 return false;
             },4)) { m.send_stalls+=peer.SendStalled(); break; }
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+            if(ready&&view.output.Enabled()&&!view.azahar){
+                std::uint64_t captured{};
+                if(local_frames.Take(local_picture,captured)){
+                    const bool native=view.blue_mode;
+                    auto pixels=native?std::shared_ptr<std::vector<std::uint32_t>>{}:std::make_shared<std::vector<std::uint32_t>>(doubleshot::local_frame::Bgra(local_picture));
+                    const auto at=a::Now();const unsigned leg=m.sessions==1?0u:1u;
+                    ++m.video;++m.video_leg[leg];++m.local_raw_frames;
+                    if(previous_local){m.video_max_gap=std::max(m.video_max_gap,at-previous_local);m.video_gaps+=at-previous_local>80000;}
+                    previous_local=at;
+                    if(m.video_leg[leg]==1){if(!leg)m.first_video_us=at-connected;else if(disconnected)m.reconnect_us=at-disconnected;}
+                    {std::lock_guard guard(view.mutex);
+                        if(native){if(!view.native_yuv||*view.native_yuv!=local_picture)++m.changes;view.native_yuv=std::make_shared<std::vector<std::uint8_t>>(std::move(local_picture));view.native_yuv_stamp=captured;view.native_yuv_generation=generation;}
+                        else{if(!view.pixels||*view.pixels!=*pixels)++m.changes;view.pixels=std::move(pixels);}
+                    }
+                    remember(false);
+                    if(!got_video&&view.window)PostMessageW(view.window,StreamReady,generation,0);
+                    got_video=true;view.Changed();
+                    // A native frame is ready now; do not wait for WM_TIMER's
+                    // desktop UI cadence to make it available to the worker.
+                    if(native)PublishNativeDeviceFrame(view);
+                }
+            }
+#endif
             if (a::Now()-last_rx>2000000) { ++m.receive_timeouts; break; }
             if (ready && now>=connected) {
                 if(diagnostic && ip=="127.0.0.1" && now-started>=next_screenshot) {
@@ -2956,7 +3904,45 @@ void Receive(View& view,const std::string& ip,a::Key key,const std::filesystem::
                     }
                 }
 #ifdef CEMUX_ALLY_CAMERA
-                const bool offer=media_active && (camera_test || (!diagnostic && view.camera_enabled.load()));
+                bool physicalCapture=false;bool automaticCapture=false;unsigned requestedCapture=0;
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+                physicalCapture=view.output.Enabled();
+                automaticCapture=physicalCapture&&view.blue_mode;
+                if(physicalCapture){
+                    const auto caps=view.output.Read().capabilities;
+                    const unsigned available=((caps&doubleshot::device::Microphone)?1u:0u)|((caps&doubleshot::device::CameraEncoded)?2u:0u);
+                    // Requests handled by peer.Poll carry a timestamp newer than
+                    // the start of this loop. Evaluate their lease after polling.
+                    requestedCapture=automaticCapture?capture_demand.Mask(a::Now(),media_active,available):
+                        media_active?((view.mic_enabled?1u:0u)|(view.camera_enabled?2u:0u)):0u;
+                    view.automatic_capture_mask=automaticCapture?requestedCapture:0;
+                    view.output.Capture(requestedCapture);
+                }
+                if(physicalCapture&&media_active&&(requestedCapture&2)){
+                    ++m.physical_camera_capture_ticks;
+                    std::vector<std::uint8_t> coded;
+                    if(view.output.TakeCamera(coded)){
+                        physical_camera_seen=true;++m.physical_camera_received;
+                        if(!doubleshot::camera::Inspect(coded).valid)++m.physical_camera_invalid;
+                        if(auto decoded=physical_camera.Feed(coded,a::Now())){
+                            // Decode every coded picture for H.264 references,
+                            // but finish sending the active NV12 image first.
+                            physical_camera_pending=std::move(decoded);++m.physical_camera_decoded;
+                        }else{
+                            using State=doubleshot::camera::Decoder::Status;
+                            m.physical_camera_needs_profile+=physical_camera.State()==State::NeedsProfile;
+                            m.physical_camera_decode_errors+=physical_camera.State()==State::Rejected;
+                            if(!physical_camera.Ready(a::Now())){camera_frame.reset();physical_camera_pending.reset();camera_part=0;}
+                        }
+                    }
+                }else{physical_camera.Reset();physical_camera_seen=false;physical_camera_pending.reset();}
+#endif
+                bool offer=!physicalCapture && media_active && (camera_test || (!diagnostic && view.camera_enabled.load()));
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+                if(physicalCapture)offer=media_active&&(automaticCapture?
+                    bool(view.output.Read().capabilities&doubleshot::device::CameraEncoded):view.camera_enabled&&physical_camera.Ready(now));
+                if(automaticCapture&&!(requestedCapture&2))camera_wanted=false;
+#endif
                 if (offer!=camera_offered) {
                     const std::uint8_t value=offer;
                     if (!peer.Queue(a::Type::CameraOffer,{&value,1})) break;
@@ -2967,10 +3953,14 @@ void Receive(View& view,const std::string& ip,a::Key key,const std::filesystem::
                 const auto cameraStatus=[&](int value) { if (view.camera_state.exchange(value)!=value) view.Changed(); };
                 if (!camera_wanted) {
                     stopCamera(); camera_frame.reset(); camera_part=0; camera_retry.Reset();
-                    cameraStatus(offer?1:0);
+                    int state=offer?1:0;
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+                    if(physicalCapture&&(automaticCapture||view.camera_enabled))state=offer?1:physical_camera_seen?-2:1;
+#endif
+                    cameraStatus(state);
                 } else {
-                    if (!synthetic_camera && !camera && camera_retry.Ready(now)) {
-                        camera=std::make_unique<a::CameraCapture>();cameraStatus(1);
+                    if (!physicalCapture && !synthetic_camera && !camera && camera_retry.Ready(now)) {
+                        camera=std::make_unique<a::CameraCapture>();++m.pc_camera_starts;cameraStatus(1);
                     }
                     if (camera && !camera_stopping && camera->Error()) {
                         m.camera_error=camera->Error(); m.camera_error_code=camera->ErrorCode();
@@ -2978,9 +3968,17 @@ void Receive(View& view,const std::string& ip,a::Key key,const std::filesystem::
                         camera_frame.reset();camera_part=0;
                     }
                     if (camera_frame && now>=camera_until) { camera_frame.reset(); camera_part=0; }
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+                    if(physicalCapture&&!camera_frame&&physical_camera_pending&&now>=camera_due){
+                        camera_frame=std::move(physical_camera_pending);camera_part=0;
+                        // Chunked transport may take longer than one capture
+                        // interval. Keep a bounded frame through the wire lease.
+                        camera_until=a::Now()+cam::Expiry;camera_due=a::Now()+cam::Interval;
+                    }
+#endif
                     if (!camera_frame && now>=camera_due) {
-                        if (synthetic_camera) { camera_frame=std::make_unique<cam::Frame>(); camera_frame->fill(96); }
-                        else if (camera && !camera_stopping) camera_frame=camera->Take();
+                        if (!physicalCapture && synthetic_camera) { camera_frame=std::make_unique<cam::Frame>(); camera_frame->fill(96); }
+                        else if (!physicalCapture && camera && !camera_stopping) camera_frame=camera->Take();
                         if (camera_frame) {
                             camera_until=now+cam::Interval;camera_due=camera_until;
                             camera_retry.Reset();m.camera_error="none";m.camera_error_code=S_OK;
@@ -2993,6 +3991,55 @@ void Receive(View& view,const std::string& ip,a::Key key,const std::filesystem::
                         std::copy_n(camera_frame->data()+camera_part*cam::Chunk,n,packet.data()+1);
                         if (peer.QueueCamera(std::span(packet).first(n+1)) && ++camera_part==cam::Chunks) {
                             camera_frame.reset(); camera_part=0; ++m.camera_frames; cameraStatus(2);
+                        }
+                    }
+                }
+#endif
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+                if(ir_host){
+                    const auto adapter=view.output.Read();const bool fresh=adapter.stamp&&now>=adapter.stamp&&now-adapter.stamp<100'000;
+                    const bool available=view.blue_mode&&view.output.Enabled()&&(adapter.capabilities&doubleshot::device::NativeIr)&&fresh&&
+                        (adapter.state==doubleshot::device::State::Ready||adapter.state==doubleshot::device::State::Streaming);
+                    view.output.NativeIrLease(available&&ir_lease&&now<ir_lease_until);
+                    const std::array<std::uint8_t,2> ir_state{std::uint8_t(available),std::uint8_t(available?((adapter.raw[81]&3)|(adapter.raw[80]&0x10)):0)};
+                    if(now>=ir_status_due||ir_state!=last_ir_state){
+                        if(!peer.Queue(a::Type::IrState,ir_state))break;last_ir_state=ir_state;ir_status_due=now+50'000;}
+                    unsigned error{};std::vector<std::uint8_t> bytes;
+                    if(ir_net_id&&view.output.TakeNativeIr(ir_ipc_id,error,bytes)){
+                        if(!irReply(ir_net_id,error,bytes))break;ir_net_id=ir_ipc_id=0;
+                    }
+                }
+                if(view.blue_mode&&view.output.Enabled()){
+                    if(write_net_id){
+                        unsigned error{},pages{};
+                        if(view.output.TakePhysicalWrite(write_ipc_id,error,pages)){
+                            if(!error)physical_current=physical_updated;else physical_generation=0;
+                            if(!writeReply(write_net_id,error))break;write_net_id=write_ipc_id=0;
+                        }else if(now>=write_deadline){
+                            view.output.CancelPhysicalWrite();physical_generation=0;
+                            if(!writeReply(write_net_id,doubleshot::accessory::Timeout))break;write_net_id=write_ipc_id=0;
+                        }
+                    }
+                    bool digital_pending=false;{std::lock_guard lock(view.mutex);digital_pending=!view.amiibo_to_send.empty();}
+                    if(digital_pending){nfc_demand.Digital();physical_generation=0;}
+                    const auto adapter=view.output.Read();
+                    const bool available=bool(adapter.capabilities&doubleshot::device::PhysicalNfc)&&
+                        (adapter.state==doubleshot::device::State::Ready||adapter.state==doubleshot::device::State::Streaming);
+                    const bool start=nfc_demand.Ready(now,media_active,available,amiibo_expiry||digital_pending||write_net_id);
+                    if(nfc_demand.CancelNeeded()&&view.output.CancelPhysicalScan()){nfc_demand.Cancelled();++m.nfc_cancels;}
+                    if(start){if(const auto id=view.output.BeginPhysicalScan()){nfc_demand.Started(id,now);++m.nfc_starts;}}
+                    std::array<std::uint8_t,540> tag{};unsigned error{},request{},bytes{};
+                    if(view.output.TakeTag(tag,error,&request,&bytes)){
+                        if(!error&&bytes!=532&&bytes!=540)error=doubleshot::accessory::Unsupported;
+                        if(error){++m.nfc_read_errors;m.nfc_last_error=error;}
+                        if(const auto id=nfc_demand.Complete(request,error,now)){
+                            physical_generation=bytes==532?id:0;
+                            if(physical_generation)std::copy_n(tag.begin(),532,physical_current.begin());
+                            a::Bytes body(4+bytes);for(unsigned i=0;i<4;++i)body[i]=std::uint8_t(id>>(8*i));
+                            std::copy_n(tag.begin(),bytes,body.begin()+4);
+                            if(!peer.Queue(a::Type::PhysicalAmiibo,body))break;
+                            offered_family=0;offered_slot=0;offered_mount={};offered_move_from.reset();
+                            physical_placement=true;amiibo_expiry=now+4000000;++m.nfc_forwarded;
                         }
                     }
                 }
@@ -3056,14 +4103,28 @@ void Receive(View& view,const std::string& ip,a::Key key,const std::filesystem::
                     next_mic=now+10000;
                 }
                 if constexpr (HostProfile) if (!diagnostic) {
-                    if (media_active && view.mic_enabled && !microphone && view.mic_state>=0) {
+                    bool physicalMic=false;
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+                    physicalMic=view.output.Enabled();
+                    if(physicalMic){
+                        if(microphone){collectMic(microphone);microphone.reset();}
+                        const bool active=media_active&&(automaticCapture?bool(requestedCapture&1):view.mic_enabled.load());
+                        if(physical_mic_active&&!active&&!peer.Queue(a::Type::Microphone,{}))break;
+                        physical_mic_active=active;
+                        view.mic_state=active?2:automaticCapture?1:0;
+                        for(const auto& pcm:view.output.TakeMic())if(active){
+                            if(peer.QueueMedia(a::Type::Microphone,pcm)){++m.mic_sent;view.mic_state=2;}else ++m.mic_dropped;
+                        }
+                    }
+#endif
+                    if (!physicalMic && media_active && view.mic_enabled && !microphone && view.mic_state>=0) {
                         microphone=std::make_unique<Microphone>();
                         if (!microphone->Start()) { collectMic(microphone); microphone.reset(); view.mic_state=-1; }
                     } else if ((!media_active || !view.mic_enabled) && microphone) {
                         collectMic(microphone); microphone.reset(); view.mic_state=0;
                         if (!peer.Queue(a::Type::Microphone,{})) break;
                     }
-                    if (microphone && !microphone->Pump(peer)) break;
+                    if (!physicalMic && microphone && !microphone->Pump(peer)) break;
                     if (microphone && microphone->sent) { view.mic_state=2; view.mic_level=microphone->peak; }
                 }
                 if (diagnostic && m.sessions==1 && seconds>=55 && now-connected>31000000 &&
@@ -3074,11 +4135,19 @@ void Receive(View& view,const std::string& ip,a::Key key,const std::filesystem::
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        if (audio) { m.played+=audio->written; m.dropped+=audio->dropped; }
+        collectAudio(audio);
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        nfc_demand.Disconnect();if(view.blue_mode&&view.output.Enabled()){view.output.CancelPhysicalScan();if(write_net_id)view.output.CancelPhysicalWrite();view.output.NativeIrLease(false);}
+        view.automatic_capture_mask=0;
+        if(view.output.Enabled())view.output.Capture(0);
+#endif
         collectMic(microphone); microphone.reset();
         if (view.mic_state==2) view.mic_state=view.mic_enabled?1:0;
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        if(view.output.Enabled())view.output.AudioStop();
+#endif
         peer.Close(); view.rumble_until=0; view.home_until=0; view.linked=false; audio.reset(); video.reset();
-        view.azahar=false;
+        view.azahar=false;view.melonds=false;
 #ifdef CEMUX_ALLY_CAMERA
         stopCamera(); view.camera_state=view.camera_enabled?1:0;
 #endif
@@ -3118,6 +4187,15 @@ void Receive(View& view,const std::string& ip,a::Key key,const std::filesystem::
     }
     m.presents=view.presents; m.motor_requests=view.motor_requests; m.motor_failures=view.motor_failures;
     m.sensors=view.sensor_state;
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+    if(view.blue_mode){
+        // Empty reconnect attempts must not erase the last game's evidence.
+        if(m.sessions){
+            m.Write(report);
+            m.Write(report.parent_path()/(L"GamePad-Link-session-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64())+L".txt"));
+        }
+    }else
+#endif
     m.Write(report);
 }
 #ifdef DOUBLE_SHOT_AZAHAR
@@ -3215,29 +4293,57 @@ void LivePairingFormTest(View& view,PairingInvite request,const std::filesystem:
             if (request.record.code[i]>='A' && request.record.code[i]<='F') request.record.code[i]+='a'-'A';
     }
     const auto invite=std::optional<PairingInvite>{std::move(request)};
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+    const bool native_frames=direct&&invite->tab==0&&invite->record.ip=="127.0.0.1"&&a::Env("DOUBLE_SHOT_NATIVE_FRAME_CHECK")=="1";
+    const bool camera_frames=direct&&invite->record.ip=="127.0.0.1"&&a::Env("DOUBLE_SHOT_CAMERA_ANNEXB_CHECK")=="1";
+    std::vector<std::uint8_t> camera_fixture;
+    if(camera_frames){
+        std::ifstream fixture(doubleshot::device::ExecutableDirectory()/L"camera-keyframe.h264",std::ios::binary);
+        camera_fixture.assign(std::istreambuf_iterator<char>(fixture),{});
+        if(!doubleshot::camera::Inspect(camera_fixture).valid)throw std::runtime_error("Generated camera codec fixture is missing or invalid");
+        view.camera_enabled=true;
+    }
+    if((native_frames||camera_frames)&&!view.output.Start(L"SIMULATE",doubleshot::device::ExecutableDirectory()))
+        throw std::runtime_error("Could not start simulated GamePad encoder for native-frame check");
+    const bool physical_setup=direct&&invite->record.ip=="127.0.0.1"&&a::Env("DOUBLE_SHOT_PHYSICAL_SETUP_CHECK")=="1";
+    const auto physical_tap=[&](doubleshot::setup::Rect area){
+        view.physical_setup_contact=false;
+        if(!PhysicalSetupTouch(view,{(area.left+area.right)/2,(area.top+area.bottom)/2},true))
+            throw std::runtime_error("Physical setup action did not reach the actual connection form");
+        view.physical_setup_contact=false;
+    };
+#endif
     view.pairing=audit/L"GamePad-Link-pairing.bin";
     view.legacy_pairing.clear();
     const PairingRecord other{invite->record.ip,"F34EB1C928D7459810ADB57EE6DCA112"};
-    view.saved_hosts[1-invite->tab]=other;
-    if (!view.WritePairing(view.PairingFor(invite->tab==0),other)) throw std::runtime_error("Could not stage independent pairing fixture");
-    const auto typeField=[](HWND field,const std::string& text) {
+    const auto other_tab=(invite->tab+1)%view.saved_hosts.size();
+    view.saved_hosts[other_tab]=other;
+    if (!view.WritePairing(view.PairingFor(other_tab),other)) throw std::runtime_error("Could not stage independent pairing fixture");
+    const auto typeField=[&](HWND field,const std::string& text) {
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        if(physical_setup){
+            view.setup=true;
+            TypePhysicalField(view,field==view.address_field?doubleshot::setup::Field::Address:doubleshot::setup::Field::Code,text,physical_tap);
+            return;
+        }
+#endif
         SetWindowTextW(field,L"");
         for (const unsigned char character:text) SendMessageW(field,WM_CHAR,character,1);
     };
     if (direct) {
         view.saved_hosts[invite->tab]=other;
-        if (!view.WritePairing(view.PairingFor(invite->tab==1),other)) throw std::runtime_error("Could not stage obsolete saved pairing");
+        if (!view.WritePairing(view.PairingFor(invite->tab),other)) throw std::runtime_error("Could not stage obsolete saved pairing");
         SelectHostTab(view,invite->tab,true);
         typeField(view.address_field,invite->record.ip);
         typeField(view.code_field,invite->record.code);
         SendMessageW(view.window,WM_COMMAND,MAKEWPARAM(FirstHostTab+invite->tab,BN_SETFOCUS),0);
         SendMessageW(view.host_tabs[invite->tab],BM_CLICK,0,0);
         if (Field(view.address_field)!=invite->record.ip || Field(view.code_field)!=invite->record.code ||
-            view.ReadPairing(view.PairingFor(invite->tab==1))!=other)
+            view.ReadPairing(view.PairingFor(invite->tab))!=other)
             throw std::runtime_error("Direct typing was altered or trusted before authenticating");
     } else if (!LoadPairingInvite(view,file) || view.host_tab!=invite->tab ||
                Field(view.address_field)!=invite->record.ip || Field(view.code_field)!=invite->record.code ||
-               !IsWindowEnabled(view.connect_button) || std::filesystem::exists(view.PairingFor(invite->tab==1)))
+               !IsWindowEnabled(view.connect_button) || std::filesystem::exists(view.PairingFor(invite->tab)))
         throw std::runtime_error("Imported connection did not populate the actual form without trusting it");
     const auto pump=[&] {
         MSG message{};
@@ -3245,11 +4351,24 @@ void LivePairingFormTest(View& view,PairingInvite request,const std::filesystem:
             if (message.message==WM_QUIT) throw std::runtime_error("Import test window closed unexpectedly");
             TranslateMessage(&message); DispatchMessageW(&message);
         }
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        if(native_frames||camera_frames){
+            static std::uint64_t next_camera=0;
+            if(camera_frames&&a::Now()>=next_camera){
+                if(!view.output.TestCamera(camera_fixture))throw std::runtime_error("Simulated encoded-camera injection failed");next_camera=a::Now()+200000;
+            }
+            UpdateControls(view);PublishDeviceView(view);
+        }
+#endif
+        if(invite->tab==0 && a::Env("DOUBLE_SHOT_CEMU_SETUP_CHECK")=="1" && view.linked) {
+            std::lock_guard guard(view.mutex);
+            view.touch=true;view.x=3975;view.y=401;
+        }
     };
     for (unsigned pass=0;pass<2;++pass) {
         if (pass) {
             View reloaded; reloaded.pairing=view.pairing; reloaded.LoadPairing();
-            if (reloaded.saved_hosts[invite->tab]!=invite->record || reloaded.saved_hosts[1-invite->tab]!=other)
+            if (reloaded.saved_hosts[invite->tab]!=invite->record || reloaded.saved_hosts[other_tab]!=other)
                 throw std::runtime_error("Imported pairing did not survive reload independently");
             view.saved_hosts=reloaded.saved_hosts;
             typeField(view.address_field,reloaded.ip);
@@ -3257,6 +4376,9 @@ void LivePairingFormTest(View& view,PairingInvite request,const std::filesystem:
         }
         // Use the same Connect command, worker and native callbacks as the normal app.
         if (pass && direct) StartLink(view,true);
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        else if(physical_setup)physical_tap(doubleshot::setup::Connect);
+#endif
         else SendMessageW(view.connect_button,BM_CLICK,0,0);
         const auto generation=view.connection.load();
         const auto address=Field(view.address_field),code=Field(view.code_field);
@@ -3269,7 +4391,7 @@ void LivePairingFormTest(View& view,PairingInvite request,const std::filesystem:
                 pump();
                 bool picture=false;
                 { std::lock_guard guard(view.mutex); picture=view.pixels && !view.pixels->empty(); }
-                if (view.linked && picture && view.ReadPairing(view.PairingFor(invite->tab==1))==invite->record) {
+                if (view.linked && picture && view.ReadPairing(view.PairingFor(invite->tab))==invite->record) {
                     if (!streaming) streaming=a::Now();
                     if (a::Now()-streaming>=4000000) break;
                 }
@@ -3279,9 +4401,23 @@ void LivePairingFormTest(View& view,PairingInvite request,const std::filesystem:
         } catch (...) { ++view.connection; worker.join(); throw; }
         ++view.connection; worker.join();
         pump();
+        std::shared_ptr<const std::vector<std::uint32_t>> picture;
+        {std::lock_guard guard(view.mutex);picture=view.pixels;}
+        if(picture){
+            std::ofstream image(audit/(pass?L"reconnect.ppm":L"typed-connect.ppm"),std::ios::binary);
+            const bool bottom=picture->size()==a::BottomWidth*a::BottomHeight;
+            image<<"P6\n"<<(bottom?a::BottomWidth:Width)<<' '<<(bottom?a::BottomHeight:Height)<<"\n255\n";
+            for(const auto p:*picture){const char rgb[]{char(p>>16),char(p>>8),char(p)};image.write(rgb,3);}
+        }
     }
-    if (view.ReadPairing(view.PairingFor(invite->tab==0))!=other)
+    if (view.ReadPairing(view.PairingFor(other_tab))!=other)
         throw std::runtime_error("Import overwrote the other emulator's pairing");
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+    if(physical_setup)std::cout<<"PASS on-pad touch-keyboard and Connect event path used native authentication; no radio/input-hardware claim.\n";
+    if(native_frames||camera_frames)view.output.Stop();
+    if(native_frames)std::cout<<"PASS native local frames routed into simulated GamePad media worker; no physical radio claim.\n";
+    if(camera_frames)std::cout<<"PASS generated encoded-camera frames exercised the physical IPC/decoder/host wire path; no stock-camera or webcam claim.\n";
+#endif
     std::cout<<(direct?"PASS: directly typed case-insensitive code replaced an obsolete pairing through the native form; no import; ":
                        "PASS: diagnostic pairing-file path; ")
              <<"native host authentication, live picture, encrypted save, automatic saved reconnect and other-emulator preservation verified\n";
@@ -3528,10 +4664,46 @@ bool DirectDs4SelfTest() {
 #endif
 }
 
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+bool CheckPhysicalBottomFill() {
+    doubleshot::device::DeviceCanvas canvas;if(!canvas.Prepare())return false;
+    const RECT bounds{0,0,854,480};
+    const auto physical=FrameDestination(bounds,true,true),handheld=FrameDestination(bounds,true,false);
+    if(!EqualRect(&physical,&bounds)||handheld.left<=0||handheld.right>=854)return false;
+    const auto cemu=FrameDestination(bounds,false,true),priorCemu=FitCanvas(bounds,false);
+    if(!EqualRect(&cemu,&priorCemu))return false;
+    constexpr std::array<std::uint32_t,4> colors{0x00ff2020,0x0020ff20,0x002020ff,0x00ffe020};
+    std::vector<std::uint32_t> frame(a::BottomWidth*a::BottomHeight);
+    for(unsigned y=0;y<a::BottomHeight;++y)for(unsigned x=0;x<a::BottomWidth;++x)
+        frame[y*a::BottomWidth+x]=colors[(x>=a::BottomWidth/2)+2*(y>=a::BottomHeight/2)];
+    for(unsigned host=0;host<2;++host){
+        FillRect(canvas.dc,&bounds,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        if(!PaintFrame(canvas.dc,bounds,frame,true,true))return false;GdiFlush();
+        for(const POINT point:{POINT{0,0},POINT{853,0},POINT{0,479},POINT{853,479},POINT{426,240}}){
+            const unsigned quadrant=(point.x>=427)+2*(point.y>=240);
+            if(point.x!=426&&(canvas.Pixels()[point.y*864+point.x]&0xffffff)!=colors[quadrant])return false;
+            const auto touch=ctl::TouchAt(point.x-physical.left,point.y-physical.top,physical.right-physical.left,physical.bottom-physical.top,false);
+            if(!touch)return false;
+            const auto sourceX=std::min(319u,(touch->x-92)*320u/3883u),sourceY=std::min(239u,(3841-touch->y)*240u/3440u);
+            if(std::abs(int(sourceX)-point.x*320/854)>1||std::abs(int(sourceY)-point.y*240/480)>1)return false;
+        }
+        if(ctl::TouchAt(-1,240,854,480,false)||ctl::TouchAt(854,240,854,480,false))return false;
+    }
+    FillRect(canvas.dc,&bounds,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+    if(!PaintFrame(canvas.dc,bounds,frame,true,false))return false;GdiFlush();
+    if((canvas.Pixels()[240*864]&0xffffff)!=0)return false;
+    std::cout<<"PASS physical3DS/DS bottom fill: actual GDI output covers854x480 corners; same viewport inverse-maps touch; complete320x240 image retained. Handheld4:3 fit and native Cemu route unchanged. No radio claim.\n";
+    return true;
+}
+#endif
+
 int wmain(int argc,wchar_t** argv) {
     try {
         if (argc==2 && std::wstring_view(argv[1])==L"--self-test") {
             if constexpr (AmiiboPicker) CheckAutomaticFigureTap();
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+            if(!CheckPhysicalBottomFill())throw std::runtime_error("Physical bottom fill/touch check failed");
+#endif
             if (!SelfTest()) throw std::runtime_error("Controls, touch, motion or canvas self-test failed");
             if (!ControllerSelfTest(false) || !ControllerSelfTest(true))
                 throw std::runtime_error("SDL controller fixture failed");
@@ -3561,20 +4733,67 @@ int wmain(int argc,wchar_t** argv) {
             return 0;
         }
         const bool check=argc==4 && std::wstring_view(argv[1])==L"--check";
-        const bool ui_check=argc==2 && std::wstring_view(argv[1])==L"--ui-test";
+        const bool gamepad_ui_check=argc==2 && std::wstring_view(argv[1])==L"--gamepad-ui-test";
+        const bool ui_check=argc==2 && (std::wstring_view(argv[1])==L"--ui-test"||gamepad_ui_check);
         const bool pairing_check=argc==3 && std::wstring_view(argv[1])==L"--pairing-ui-test";
         const bool import_check=argc==4 && std::wstring_view(argv[1])==L"--pairing-import-test";
         const bool direct_check=argc==3 && std::wstring_view(argv[1])==L"--direct-pairing-test";
-        if (argc!=1 && !check && !ui_check && !pairing_check && !import_check && !direct_check) throw std::runtime_error(
+        if(argc==2&&std::wstring_view(argv[1])==L"--gamepad-country"){std::cout<<"Country selection is part of the firmware installer.\n";return 0;}
+        const bool gamepad_start=argc==3&&std::wstring_view(argv[1])==L"--gamepad";
+        const bool gamepad_auto=argc==2&&(std::wstring_view(argv[1])==L"--gamepad-auto"||
+            std::wstring_view(argv[1])==L"--gamepad-setup"||std::wstring_view(argv[1])==L"--gamepad-folders");
+        const bool symbol_check=argc==3&&std::wstring_view(argv[1])==L"--gamepad-pair-ui-test";
+        const bool blue_check=argc==3&&std::wstring_view(argv[1])==L"--blue-menu-test";
+        const bool auto_check=argc==3&&std::wstring_view(argv[1])==L"--private-auto-test";
+        const bool lifetime_check=argc==2&&std::wstring_view(argv[1])==L"--private-lifetime-test";
+        if (argc!=1 && !check && !ui_check && !pairing_check && !import_check && !direct_check && !gamepad_start && !gamepad_auto && !blue_check && !auto_check && !lifetime_check && !symbol_check) throw std::runtime_error(
 #ifdef CEMUX_ALLY_DOUBLE_SHOT
             "Usage: Double Shot.exe"
 #else
             "Usage: GamePad-Link.exe"
 #endif
         );
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        doubleshot::device::TimingScope timer;
+#else
         struct Timer { Timer(){timeBeginPeriod(1);} ~Timer(){timeEndPeriod(1);} } timer;
+#endif
         View view;
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        struct Instance{HANDLE mutex{};~Instance(){if(mutex)CloseHandle(mutex);}} instanceLock;
+        if(!check&&!ui_check&&!pairing_check&&!import_check&&!direct_check&&!blue_check&&!auto_check&&!lifetime_check&&!symbol_check){
+            const bool wantsGamePad=gamepad_auto||gamepad_start||argc==1;
+            if(wantsGamePad)doubleshot::desktop::RegisterReceiver();
+            const auto requestedRoot=wantsGamePad?doubleshot::build::RootToken(doubleshot::desktop::Root()):0u;
+            instanceLock.mutex=CreateMutexW(nullptr,FALSE,doubleshot::build::MutexName);
+            if(GetLastError()==ERROR_ALREADY_EXISTS){
+                const auto existing=FindWindowW(doubleshot::build::WindowClass,nullptr);
+                if(!existing)throw std::runtime_error("Private Double Shot is still starting. Open this build again in a moment.");
+                if(doubleshot::build::ReuseOrClose(existing,gamepad_auto&&std::wstring_view(argv[1])==L"--gamepad-folders"?2:
+                    gamepad_auto&&std::wstring_view(argv[1])==L"--gamepad-setup"?1:3,requestedRoot))return 0;
+                CloseHandle(instanceLock.mutex);
+                instanceLock.mutex=CreateMutexW(nullptr,FALSE,doubleshot::build::MutexName);
+            }
+        }
+        view.blue_mode=symbol_check||gamepad_auto||blue_check||auto_check||lifetime_check||gamepad_start||
+            argc==1;
+        view.blue_open=view.blue_mode.load();
+        view.blue_fixture=symbol_check||auto_check||lifetime_check;
+        // Explicit offline integration tests exercise normal native auto-launch
+        // with a simulated USB worker. Normal launches never select this path.
+        const bool native_usb_fixture=gamepad_auto&&
+            a::Env("DOUBLE_SHOT_PRIVATE_TEST_ADAPTER")=="SIMULATE"&&
+            !a::Env("DOUBLE_SHOT_PRIVATE_ROOT").empty();
+        if(native_usb_fixture)view.blue_fixture=true;
+        if(auto_check){view.blue_test_report=argv[2];view.blue_test_started=GetTickCount64();}
+#endif
         if (check) {
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+            if(a::Env("DOUBLE_SHOT_VIDEO_PIPELINE_CHECK")=="1"){
+                if(!view.output.Start(L"SIMULATE",doubleshot::device::ExecutableDirectory()))throw std::runtime_error("Private simulated video worker did not start");
+                view.blue_mode=true;view.blue_open=false;view.setup=false;view.panel=false;view.overlay_open=false;view.linked=true;view.native_passthrough=true;
+            }
+#endif
             const auto address=a::Env("CEMUX_ALLY_BIND");
             auto code=a::Env("CEMUX_ALLY_CODE");
 #ifdef DOUBLE_SHOT_AZAHAR
@@ -3597,12 +4816,12 @@ int wmain(int argc,wchar_t** argv) {
         if (!n || n==exe_path.size()) throw std::runtime_error("Could not locate receiver settings directory");
         const auto directory=std::filesystem::path(exe_path.data()).parent_path();
         auto settings=directory;
-        if (!ui_check && !pairing_check && !import_check && !direct_check) {
+        if (!ui_check && !pairing_check && !import_check && !direct_check && !blue_check && !symbol_check) {
             wchar_t appdata[MAX_PATH]{};
             const auto length=GetEnvironmentVariableW(L"LOCALAPPDATA",appdata,MAX_PATH);
             if (length && length<MAX_PATH) {
                 std::error_code ec;
-                auto candidate=std::filesystem::path(appdata)/AppDataFolder;
+                auto candidate=view.blue_mode?doubleshot::desktop::Root():std::filesystem::path(appdata)/AppDataFolder;
                 std::filesystem::create_directories(candidate,ec);
                 if (!ec) settings=std::move(candidate);
             }
@@ -3625,6 +4844,9 @@ int wmain(int argc,wchar_t** argv) {
 #ifdef DOUBLE_SHOT_AZAHAR
             view.LoadBindings(false,true);
             view.LoadBindings(true,true);
+            view.host_tab=2;
+            view.LoadBindings(false,true); view.LoadBindings(true,true);
+            view.host_tab=0;
 #endif
             if constexpr (AmiiboPicker) {
                 for (std::size_t i=0;i<NfcPathFiles.size();++i) {
@@ -3652,10 +4874,16 @@ int wmain(int argc,wchar_t** argv) {
         view.LoadController();
         view.LoadRumble();
         view.LoadOptions();
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        if(view.blue_mode){view.show_home=false;view.mic_enabled=false;view.camera_enabled=false;}
+#endif
         WNDCLASSW cls{};
         cls.lpfnWndProc=Window; cls.hInstance=instance; cls.lpszClassName=L"CemuXAllyGamePad";
         cls.hCursor=LoadCursorW(nullptr,IDC_ARROW);
         if constexpr (HostProfile) cls.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(101));
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        if(!ui_check&&!pairing_check&&!import_check&&!direct_check&&!blue_check&&!symbol_check)cls.lpszClassName=doubleshot::build::WindowClass;
+#endif
         if (!RegisterClassW(&cls)) throw std::runtime_error("Could not register GamePad window");
         const auto title=
 #if defined(CEMUX_ALLY_DOUBLE_SHOT)
@@ -3697,7 +4925,8 @@ int wmain(int argc,wchar_t** argv) {
         for (unsigned i=0;i<labels.size();++i) {
             view.host_tabs[i]=child(L"BUTTON",labels[i],BS_PUSHLIKE|BS_RADIOBUTTON|WS_TABSTOP|(i==0?WS_GROUP:0),FirstHostTab+i);
         }
-        if (view.saved_hosts[1]==PairingRecord{view.ip,view.code} && !view.ip.empty()) view.host_tab=1;
+        for(unsigned tab=0;tab<view.saved_hosts.size();++tab)
+            if(view.saved_hosts[tab]==PairingRecord{view.ip,view.code} && !view.ip.empty()) view.host_tab=tab;
 #endif
         view.controls_button=child(L"BUTTON",L"Controls",WS_VISIBLE|WS_GROUP,ShowControls);
         view.rumble_button=child(L"BUTTON",L"Test rumble",0,PulseRumble);
@@ -3725,7 +4954,7 @@ int wmain(int argc,wchar_t** argv) {
             0,ForgetHost);
         if constexpr (!Overlay) {
         const auto menu=CreateMenu(), controls=CreatePopupMenu();
-        AppendMenuW(controls,MF_STRING,ShowControls,HostProfile?L"Test controller\tF1":L"Test or remap buttons\tF1");
+        AppendMenuW(controls,MF_STRING,ShowControls,L"Test or remap buttons\tF1");
         AppendMenuW(controls,MF_STRING,NextController,L"Use next detected controller");
         if (!HostProfile) {
             AppendMenuW(controls,MF_STRING,ResetBindings,L"Reset button mappings");
@@ -3752,11 +4981,70 @@ int wmain(int argc,wchar_t** argv) {
             else FitToWorkArea(view.window,initial);
         }
         Layout(view);
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        if(symbol_check){GamePadPairingSelfTest(view,argv[2]);DestroyWindow(view.window);return 0;}
+        if(blue_check){BlueMenuSelfTest(view,argv[2]);DestroyWindow(view.window);return 0;}
+        if(gamepad_ui_check){
+            if(!view.output.Start(L"SIMULATE",directory))throw std::runtime_error("Simulated worker launch failed");
+            SetPropW(view.window,L"DoubleShotPhysicalOutput",reinterpret_cast<HANDLE>(1));
+            SetWindowPos(view.window,nullptr,0,0,854,480,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+            view.setup=false;view.panel=false;view.linked=true;view.azahar=false;
+            std::array<std::uint8_t,128> raw{};for(unsigned i=0;i<4;++i)Put16(raw.data()+6+2*i,2050);
+            Put16(raw.data()+19,8000);
+            const auto feed=[&]{if(!view.output.TestInput(raw))throw std::runtime_error("Physical input fixture failed");UpdateControls(view);};
+            feed();if(!view.pad_state.connected||view.pad_state.axes[0])throw std::runtime_error("Neutral GamePad state failed");
+            raw[3]=0;raw[2]=0x80;feed();Input input;
+            auto report=input.Poll(view,false,0,0);if(report[2]!=0x80)throw std::runtime_error("GamePad A did not reach emulator report");
+            PointerAt(view,{427,240},true);
+            const auto expected_touch=ctl::TouchAt(427,240,854,480,false);
+            if(!expected_touch||!view.touch||view.x!=expected_touch->x||view.y!=expected_touch->y)
+                throw std::runtime_error("GamePad touch incorrectly followed the PC window dimensions");
+            EndTouch(view,true);
+            raw[2]=0;raw[80]=0x20;feed();if(view.overlay_open||view.home_until)throw std::runtime_error("TV incorrectly triggered Double Shot or native HOME");
+            const auto hold_home=[&]{
+                raw[80]=0;raw[3]=2;view.output.Gestures().Reset();
+                view.output.Gestures().Poll(true,doubleshot::device::Now()-doubleshot::device::MenuGesture::HoldUs);
+                feed();raw[3]=0;feed();
+            };
+            hold_home();if(!view.overlay_open||view.home_until)throw std::runtime_error("Long HOME did not exclusively open Double Shot");
+            report=input.Poll(view,false,0,0);if(report[2]||report[3])throw std::runtime_error("Menu leaked game buttons");
+            hold_home();if(view.overlay_open)throw std::runtime_error("Second long HOME did not close menu");
+            view.panel=true;hold_home();
+            if(view.panel||!view.overlay_open)throw std::runtime_error("Long HOME could not exit the GamePad controls page");
+            hold_home();
+            view.overlay_open=true;
+            raw[80]=0;raw[3]=2;feed();if(view.home_until)throw std::runtime_error("HOME forwarded before release");
+            raw[3]=0;feed();if(view.home_until<=a::Now())throw std::runtime_error("Short HOME release not forwarded");
+            if(view.overlay_open)throw std::runtime_error("Short HOME remained trapped behind Double Shot menu");
+            report=input.Poll(view,false,0,0);if(!(gamepad::link_buttons::Read(report.data())&gamepad::link_buttons::Bit(gamepad::link_buttons::DigitalHome)))
+                throw std::runtime_error("Native HOME extension missing");
+            ShowRumbleStrength(view);if(!view.physical_rumble_page||view.rumble_popup)throw std::runtime_error("Rumble menu was not rendered for GamePad");
+            view.mic_enabled=true;view.camera_enabled=true;
+            SendMessageW(view.window,WM_COMMAND,ToggleMic,0);SendMessageW(view.window,WM_COMMAND,ToggleCamera,0);
+            if(view.mic_enabled||view.camera_enabled)throw std::runtime_error("Unsupported GamePad capture fell through to PC devices");
+            if(!view.output.TestInput(raw,doubleshot::device::Now()-200000))throw std::runtime_error("Stale fixture failed");
+            UpdateControls(view);if(view.pad_state.connected)throw std::runtime_error("Stale GamePad input was retained");
+            PhysicalSetupSelfTest(view,directory);
+            view.azahar=true;view.linked=true;raw[2]=0x80;Put16(raw.data()+6,3000);feed();
+            report=input.Poll(view,false,0,0);
+            if(report[2]||report[3]||(unsigned(report[6])|(unsigned(report[7])<<8))!=2048)
+                throw std::runtime_error("Physical setup buttons/stick leaked through the 3DS setup exception");
+            view.azahar=false;view.linked=false;
+            for(unsigned i=0;i<10;++i){PublishDeviceView(view);Sleep(20);}
+            view.output.Stop();DestroyWindow(view.window);
+            std::cout<<"PASS physical-backend UI fixtures: raw A/sticks, HOME/TV policy, on-pad keyboard/three-host drafts/Connect/Disconnect/confirmed Forget, held-contact suppression, rumble, stale neutralization and no PC capture substitution. Simulated input only.\n";
+            return 0;
+        }
+#endif
 #ifdef DOUBLE_SHOT_AZAHAR
         if (direct_check) {
             const auto system=a::Env("DOUBLE_SHOT_UI_HOST_SYSTEM");
-            if (system!="CemuX" && system!="AzaharX") throw std::runtime_error("Select an explicit private test host");
-            LivePairingFormTest(view,{system=="AzaharX"?1u:0u,{a::Env("CEMUX_ALLY_BIND"),a::Env("CEMUX_ALLY_CODE")}},argv[2],true);
+            if (system!="CemuX" && system!="AzaharX" && system!="melonDSX") throw std::runtime_error("Select an explicit private test host");
+            if(system=="CemuX" && a::Env("DOUBLE_SHOT_CEMU_SETUP_CHECK")=="1") {
+                if(!CemuMappingSelfTest(view))throw std::runtime_error("CemuX remapping setup check failed");
+                view.setup=true;view.linked=false;view.active=false;view.touch=false;Layout(view);
+            }
+            LivePairingFormTest(view,{system=="melonDSX"?2u:system=="AzaharX"?1u:0u,{a::Env("CEMUX_ALLY_BIND"),a::Env("CEMUX_ALLY_CODE")}},argv[2],true);
             DestroyWindow(view.window);
             return 0;
         }
@@ -3788,6 +5076,8 @@ int wmain(int argc,wchar_t** argv) {
 #ifdef DOUBLE_SHOT_AZAHAR
                 if (!AzaharMappingSelfTest(view)) throw std::runtime_error("AzaharX Ally mapping check failed");
                 std::cout<<"AzaharX Controls capture, saved layout, and mapped report passed; CemuX unchanged.\n";
+                if (!CemuMappingSelfTest(view)) throw std::runtime_error("CemuX Controls capture/swap/touch check failed");
+                std::cout<<"CemuX Controls capture, A/B/X/Y swaps, saved layout and touch report passed.\n";
 #endif
                 DestroyWindow(view.window);
                 std::cout<<"Fullscreen UI check passed: edge pixels, transparent menu, HOME, microphone, controller and connection controls.\n";
@@ -3876,8 +5166,8 @@ int wmain(int argc,wchar_t** argv) {
             if (view.host_tab!=1 || Field(view.address_field)!="192.168.1.10" || !IsWindowEnabled(view.connect_button))
                 throw std::runtime_error("AzaharX tab did not load its saved pairing");
             SendMessageW(view.host_tabs[2],BM_CLICK,0,0);
-            if (view.host_tab!=2 || IsWindowEnabled(view.connect_button))
-                throw std::runtime_error("melonDSX tab offered a connection without a host");
+            if (view.host_tab!=2 || !IsWindowEnabled(view.connect_button))
+                throw std::runtime_error("melonDSX tab did not enable its native host connection");
             SendMessageW(view.host_tabs[0],BM_CLICK,0,0);
             if (view.host_tab!=0 || Field(view.address_field)!="127.0.0.1")
                 throw std::runtime_error("CemuX pairing was not preserved when switching tabs");
@@ -3933,9 +5223,30 @@ int wmain(int argc,wchar_t** argv) {
 #else
         SetTimer(view.window,1,12,nullptr);
 #endif
-        if (!view.ip.empty()) StartLink(view,true);
-        else view.Status(L"Enter the code from the PC host once to pair.");
-        ShowWindow(view.window,SW_SHOW);
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+        if((lifetime_check||native_usb_fixture)&&!view.output.Start(L"SIMULATE",doubleshot::device::ExecutableDirectory()))throw std::runtime_error("Private fixture worker did not start");
+        if(gamepad_auto||auto_check||lifetime_check||(argc==1&&view.blue_mode)){
+            SetWindowPos(view.window,nullptr,0,0,854,480,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+            OpenBlueMenu(view,gamepad_auto&&std::wstring_view(argv[1])==L"--gamepad-folders"?1:gamepad_auto&&std::wstring_view(argv[1])==L"--gamepad-setup"?2:0);
+            if(gamepad_auto&&std::wstring_view(argv[1])==L"--gamepad-setup")ShowGamePadPairing(view);
+            view.blue_latched=gamepad_auto&&std::wstring_view(argv[1])!=L"--gamepad-auto";
+            if(gamepad_auto&&std::wstring_view(argv[1])==L"--gamepad-auto")view.blue_lifetime.Own();
+            MaintainBlueMenu(view);
+            if(gamepad_auto&&std::wstring_view(argv[1])!=L"--gamepad-auto")OpenBlueMenu(view,std::wstring_view(argv[1])==L"--gamepad-folders"?1:2);
+            if(auto_check)SetTimer(view.window,2,250,nullptr);
+        }
+        if(gamepad_start){
+            if(!view.output.Start(argv[2],doubleshot::device::ExecutableDirectory()))throw std::runtime_error("Could not start private GamePad backend");
+            view.mic_enabled=false;view.camera_enabled=false;
+            SetPropW(view.window,L"DoubleShotPhysicalOutput",reinterpret_cast<HANDLE>(1));
+            SetWindowPos(view.window,nullptr,0,0,854,480,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+        }
+#endif
+        if (!view.ip.empty()&&!view.blue_mode) StartLink(view,true);
+        else if(!view.blue_mode)view.Status(L"Enter the code from the PC host once to pair.");
+        const bool foldersOnly=gamepad_auto&&std::wstring_view(argv[1])==L"--gamepad-folders";
+        ShowWindow(view.window,(view.blue_mode||auto_check||foldersOnly)?SW_HIDE:SW_SHOW);
+        if(foldersOnly)PostMessageW(view.window,doubleshot::menu::WakeMessage,2,0);
         std::jthread sensors([&](std::stop_token token){
             std::stop_callback callback(token,[&]{view.stop=true;});
             ReadMotion(view);
@@ -3943,12 +5254,19 @@ int wmain(int argc,wchar_t** argv) {
         std::thread worker([&]{
             unsigned last=0;
             while (!view.stop) {
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+                if(!view.output.LinkReady()){std::this_thread::sleep_for(std::chrono::milliseconds(20));continue;}
+#endif
                 unsigned next=0;
                 std::string ip,code;
                 {
                     std::lock_guard lock(view.mutex);
                     next=view.connection;
-                    if (next!=last) { ip=view.ip; code=view.code; last=next; }
+                    bool retry_device=false;
+#ifdef DOUBLE_SHOT_GAMEPAD_C5
+                    retry_device=view.output.Enabled();
+#endif
+                    if (next!=last || retry_device) { ip=view.ip; code=view.code; last=next; }
                 }
                 if (ip.empty()) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
                 try { Receive(view,ip,a::ParseKey(code),directory/L"GamePad-Link-last-run.txt",0,next,code); }

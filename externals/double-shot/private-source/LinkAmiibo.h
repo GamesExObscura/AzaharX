@@ -60,11 +60,11 @@ struct SavedFigure {
 // One outstanding scan. A disconnect cancels the request and any unsent reply.
 class Inbox {
 public:
-    bool Begin(Family family,unsigned slot,std::span<const std::uint8_t> tag,std::uint64_t id=0) {
+    bool Begin(Family family,unsigned slot,std::span<const std::uint8_t> tag,std::uint64_t id=0,std::uint32_t physical_generation=0) {
         std::lock_guard lock(mutex_);
         if (busy_ || !(family==Family::Amiibo?slot==0 && TagSize(tag.size()):ValidFigure(family,slot,tag.size()))) return false;
         ++ticket_; busy_=true; move_from_=MaxSlots;
-        request_=Request{ticket_,family,slot,{tag.begin(),tag.end()},id};
+        request_=Request{ticket_,family,slot,{tag.begin(),tag.end()},id,MaxSlots,physical_generation};
         pending_slot_=std::pair{family,slot};
         return true;
     }
@@ -72,6 +72,7 @@ public:
         std::uint64_t ticket; Family family; unsigned slot;
         std::vector<std::uint8_t> tag; std::uint64_t id;
         unsigned move_from=MaxSlots;
+        std::uint32_t physical_generation{};
     };
     bool BeginMove(unsigned from,unsigned to,std::uint64_t id) {
         std::lock_guard lock(mutex_);

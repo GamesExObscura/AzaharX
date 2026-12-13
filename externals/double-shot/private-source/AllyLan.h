@@ -15,7 +15,8 @@ using Bytes=std::vector<std::uint8_t>;
 using Key=std::array<std::uint8_t,16>;
 enum class Type : std::uint8_t { Challenge=1, Proof, Ready, Video, Audio, Input, Ping, Pong, Microphone, VideoRefresh,
     Amiibo, AmiiboResult, Figure, CameraOffer, CameraWant, CameraFrame, HostMode, BottomScreen,
-    FigureWriteCaps, WritableFigure, FigureSaved, FigureMove, PortalWatch, PortalColors, StreamState };
+    FigureWriteCaps, WritableFigure, FigureSaved, FigureMove, PortalWatch, PortalColors, StreamState, MicWant, NfcWant, PhysicalAmiibo,
+    IrLease, IrState, IrRequest, IrReply, PhysicalAmiiboWrite, PhysicalAmiiboWritten };
 #ifdef CEMUX_ALLY_CLEAN_MIC
 constexpr std::uint16_t Port=45874;
 #else
@@ -52,6 +53,7 @@ public:
     void Attach(std::uintptr_t socket);
     void Close() noexcept;
     bool Open() const noexcept { return socket_!=Invalid; }
+    bool SameComputer() const noexcept;
     bool Poll(const Handler&,unsigned message_budget=32);
     bool Queue(Type,std::span<const std::uint8_t>);
     bool QueueMedia(Type,std::span<const std::uint8_t>);
@@ -76,6 +78,10 @@ public:
     Host& operator=(const Host&)=delete;
     void Poll(bool allow_accept);
     bool Ready() const { return peer_.Open() && authenticated_; }
+    bool LocalFrameNonce(Key& token) const {
+        if(!Ready()||!peer_.SameComputer())return false;
+        token=nonce_;return true;
+    }
     void Drop();
     bool Publish(Type,std::span<const std::uint8_t>);
     Bytes TakeInput();
@@ -117,6 +123,11 @@ private:
     Key nonce_{};
     Bytes input_;
     bool authenticated_{},refresh_video_{};
+    bool nfc_demand_supported_{};std::uint64_t nfc_demand_due_{};
+    bool nfc_write_supported_{};
+    bool ir_supported_{};std::uint64_t ir_lease_due_{};
+    bool capture_demand_supported_{};int microphone_wanted_=-1;
+    std::uint64_t microphone_demand_due_{},camera_demand_due_{};
 #ifdef CEMUX_ALLY_CAMERA
     bool camera_offered_{},camera_wanted_{};
     const bool camera_test_;

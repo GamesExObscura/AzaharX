@@ -17,3 +17,28 @@ IDI_ICON1               ICON                    "../../dist/azahar.ico"
 //
 
 0                       RT_MANIFEST             "../../dist/azahar.manifest"
+
+
+#include "../citra_qt/azaharx_version.h"
+1 VERSIONINFO
+ FILEVERSION AZAHARX_RELEASE_VERSION_RC
+ PRODUCTVERSION AZAHARX_RELEASE_VERSION_RC
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "040904E4"
+  BEGIN
+   VALUE "FileDescription", "AzaharX emulator\0"
+   VALUE "ProductName", "AzaharX\0"
+   VALUE "FileVersion", AZAHARX_RELEASE_VERSION "\0"
+   VALUE "ProductVersion", AZAHARX_RELEASE_VERSION "\0"
+   VALUE "OriginalFilename", "azaharx.exe\0"
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x0409, 1252
+ END
+END

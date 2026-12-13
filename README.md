@@ -36,6 +36,12 @@ with or endorsed by the Azahar team.
 - **Double Shot.** Stream the bottom screen to a Windows handheld, with controls,
   touch, motion, rumble, microphone and camera, plus native HOME handling and
   virtual amiibo and toys-to-life portal access. See [DOUBLE_SHOT.md](DOUBLE_SHOT.md).
+- **DoubleShot GamePad Edition.** Use a real Wii U GamePad (through an
+  ESP32-C5-Zero adapter) as the full bottom screen, with touch, motion, rumble,
+  microphone, camera and physical amiibo read/write. See
+  [GAMEPAD-EDITION.md](GAMEPAD-EDITION.md) and the
+  [amiibo write warning](AMIIBO-WRITING.md). In fullscreen, move the mouse to the
+  top edge to reveal the menu.
 - **Wii U / 3DS Link with CemuX.** Pair AzaharX with CemuX for games that connect
   a Wii U and a 3DS. See [WIIU_3DS_LINK.md](WIIU_3DS_LINK.md).
 - **Automatic render-thread delays.** Games that need a render-thread delay to

@@ -6,6 +6,9 @@
 #include <bcrypt.h>
 #include "AllyLan.h"
 #include "LinkAmiibo.h"
+#include "LinkNfcDemand.h"
+#include "LinkNfcWrite.h"
+#include "LinkIr.h"
 #include "LinkDimensionsLights.h"
 #include "LinkCamera.h"
 #include "LinkMic.h"
@@ -29,6 +32,14 @@ bool SizeOK(Type t,std::size_t n) {
     case Type::Ping: case Type::Pong: return n==8;
     case Type::Microphone: return n==0 || n==link_mic::Bytes;
     case Type::VideoRefresh: return n==0;
+    case Type::NfcWant: return n==5;
+    case Type::PhysicalAmiibo: return n==536||n==544;
+    case Type::PhysicalAmiiboWrite:return n==1072+link_amiibo::MacBytes;
+    case Type::PhysicalAmiiboWritten:return n==6+link_amiibo::MacBytes;
+    case Type::IrLease: return n==1;
+    case Type::IrState: return n==2;
+    case Type::IrRequest: return n>=7&&n<=526;
+    case Type::IrReply: return n>=8&&n<=528;
     case Type::Amiibo:
 #ifdef CEMUX_ALLY_AMIIBO
         return link_amiibo::TagSize(n);
@@ -50,7 +61,7 @@ bool SizeOK(Type t,std::size_t n) {
     case Type::CameraOffer: case Type::CameraWant: return n==1;
     case Type::CameraFrame: return n==1+link_camera::Chunk || n==1+link_camera::Payload(link_camera::Chunks-1);
     case Type::HostMode: return n==1;
-    case Type::StreamState: return n==1;
+    case Type::StreamState: case Type::MicWant: return n==1;
     case Type::BottomScreen: return n>1 && n<=1+BottomBytes;
     case Type::FigureWriteCaps: return n==1;
     case Type::FigureMove: return n==18+link_amiibo::MacBytes;
@@ -68,7 +79,7 @@ bool SizeOK(Type t,std::size_t n) {
 }
 bool LocalIPv4(std::uint32_t n) {
     n=ntohl(n);
-    return n==0x7f000001u || (n>>24)==10 || (n>>20)==0xac1 || (n>>16)==0xc0a8;
+    return (n>=0x7f000001u&&n<=0x7f000003u) || (n>>24)==10 || (n>>20)==0xac1 || (n>>16)==0xc0a8;
 }
 sockaddr_in Address(const std::string& ip) {
     sockaddr_in a{}; a.sin_family=AF_INET; a.sin_port=htons(Port);
@@ -83,9 +94,14 @@ std::uint64_t Now() {
         std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 std::string Env(const char* name) {
+#ifdef __MINGW32__
+    const auto* value=std::getenv(name);
+    return value?std::string(value):std::string{};
+#else
     char* value=nullptr; std::size_t n=0;
     if (_dupenv_s(&value,&n,name) || !value) return {};
     std::string out(value); std::free(value); return out;
+#endif
 }
 Key ParseKey(std::string_view text) {
     if (text.size()==22) {
@@ -124,8 +140,18 @@ static std::array<std::uint8_t,32> Hmac(Key key,std::span<std::uint8_t> message)
     BCRYPT_ALG_HANDLE alg{};
     if (BCryptOpenAlgorithmProvider(&alg,BCRYPT_SHA256_ALGORITHM,nullptr,BCRYPT_ALG_HANDLE_HMAC_FLAG)<0)
         throw std::runtime_error("CNG HMAC setup failed");
+#ifdef __MINGW32__
+    ULONG object_size{}, returned{};
+    auto status=BCryptGetProperty(alg,BCRYPT_OBJECT_LENGTH,reinterpret_cast<PUCHAR>(&object_size),sizeof(object_size),&returned,0);
+    Bytes object(object_size);BCRYPT_HASH_HANDLE hash{};
+    if(status>=0) status=BCryptCreateHash(alg,&hash,object.data(),object_size,key.data(),static_cast<ULONG>(key.size()),0);
+    if(status>=0) status=BCryptHashData(hash,message.data(),static_cast<ULONG>(message.size()),0);
+    if(status>=0) status=BCryptFinishHash(hash,out.data(),static_cast<ULONG>(out.size()),0);
+    if(hash) BCryptDestroyHash(hash);
+#else
     const auto status=BCryptHash(alg,key.data(),static_cast<ULONG>(key.size()),message.data(),
         static_cast<ULONG>(message.size()),out.data(),static_cast<ULONG>(out.size()));
+#endif
     BCryptCloseAlgorithmProvider(alg,0);
     if (status<0) throw std::runtime_error("CNG HMAC failed");
     return out;
@@ -177,6 +203,13 @@ bool Peer::Connect(const std::string& ip) {
         if (select(0,nullptr,&write,&error,&timeout)>0 && FD_ISSET(s,&write)) return true;
     }
     Close(); return false;
+}
+bool Peer::SameComputer() const noexcept {
+    if(!Open())return false;
+    sockaddr_in local{},remote{};int localSize=sizeof(local),remoteSize=sizeof(remote);
+    return getsockname(SOCKET(socket_),reinterpret_cast<sockaddr*>(&local),&localSize)==0&&
+        getpeername(SOCKET(socket_),reinterpret_cast<sockaddr*>(&remote),&remoteSize)==0&&
+        local.sin_family==AF_INET&&remote.sin_family==AF_INET&&local.sin_addr.s_addr==remote.sin_addr.s_addr;
 }
 void Peer::Close() noexcept {
     if (Open()) closesocket(std::exchange(socket_,Invalid));
@@ -260,6 +293,11 @@ Host::Host(const std::string& ip,Key key,std::uint8_t writable_families,std::uin
 }
 Host::~Host() { Drop(); closesocket(listen_); }
 void Host::Drop() {
+    nfc_demand_supported_=false;nfc_demand_due_=0;
+    nfc_write_supported_=false;link_nfc_write::HostMailbox.Disconnect();
+    ir_supported_=false;ir_lease_due_=0;link_ir::HostMailbox.Disconnect();
+    capture_demand_supported_=false;microphone_wanted_=-1;
+    microphone_demand_due_=camera_demand_due_=0;
     peer_.Close(); authenticated_=false; input_.clear(); test_pong_due_=0; refresh_video_=false;
     write_caps_sent_=false; last_mount_id_=0; last_move_id_=0;
     portal_watch_=false; portal_colors_due_=0; portal_colors_={};
@@ -311,6 +349,17 @@ void Host::Poll(bool allow_accept) {
             return true;
         }
         if (type==Type::VideoRefresh) { refresh_video_=true; ++refresh_requests_; return true; }
+        if(type==Type::IrState){
+            if(data[0]>1||(data[1]&~0x13u)||(!ir_supported_&&data[0]))return false;
+            link_ir::HostMailbox.StatusReport(ir_supported_&&data[0],data[1]&3,(data[1]&0x10)!=0,Now());return true;
+        }
+        if(type==Type::IrReply){
+            if(!ir_supported_)return false;
+            const auto id=std::uint32_t(data[0])|(std::uint32_t(data[1])<<8)|(std::uint32_t(data[2])<<16)|(std::uint32_t(data[3])<<24);
+            const auto error=unsigned(data[4])|(unsigned(data[5])<<8),n=unsigned(data[6])|(unsigned(data[7])<<8);
+            if(!id||n+8!=data.size()||n>520)return false;
+            link_ir::HostMailbox.Complete(id,error,data.subspan(8));return true;
+        }
 #ifdef CEMUX_ALLY_CAMERA
         if (type==Type::CameraOffer) {
             if (data[0]>1) return false;
@@ -361,6 +410,24 @@ void Host::Poll(bool allow_accept) {
             const auto busy=static_cast<std::uint8_t>(Result::Busy);
             return peer_.Queue(Type::AmiiboResult,{&busy,1});
         }
+        if(type==Type::PhysicalAmiibo){
+            using namespace link_amiibo;
+            const auto generation=std::uint32_t(data[0])|(std::uint32_t(data[1])<<8)|(std::uint32_t(data[2])<<16)|(std::uint32_t(data[3])<<24);
+            if(!nfc_demand_supported_)return false;
+            const bool current=link_nfc::HostDemand.Matches(generation);
+            if(current&&HostInbox.Begin(Family::Amiibo,0,data.subspan(4),0,generation)){
+                // Physical placements carry no digital file write identity.
+                // The emulator arms a separate physical callback at placement.
+                return true;
+            }
+            const auto result=std::uint8_t(current?Result::Busy:Result::NotReady);
+            return peer_.Queue(Type::AmiiboResult,{&result,1});
+        }
+        if(type==Type::PhysicalAmiiboWritten){
+            if(!nfc_write_supported_||!VerifyFigure(key_,nonce_,type,data))return false;
+            const auto id=std::uint32_t(data[0])|(std::uint32_t(data[1])<<8)|(std::uint32_t(data[2])<<16)|(std::uint32_t(data[3])<<24);
+            link_nfc_write::HostMailbox.Complete(id,unsigned(data[4])|(unsigned(data[5])<<8));return true;
+        }
         if (type==Type::Amiibo || type==Type::Figure) {
             using namespace link_amiibo;
             const auto family=type==Type::Amiibo?Family::Amiibo:static_cast<Family>(data[0]);
@@ -390,21 +457,66 @@ void Host::Poll(bool allow_accept) {
             input_gaps_120_+=gap>=120000;
 #endif
         }
+        // Opt-in bit: accepted handheld receivers never request new messages.
+        nfc_demand_supported_=data[116]=='D'&&data[117]=='S'&&data[118]==1&&(data[119]&8);
+        nfc_write_supported_=data[116]=='D'&&data[117]=='S'&&data[118]==1&&(data[119]&32);
+        link_nfc_write::HostMailbox.Available(nfc_write_supported_,now);
+        const bool ir=data[116]=='D'&&data[117]=='S'&&data[118]==1&&(data[119]&16);
+        if(!ir&&ir_supported_)link_ir::HostMailbox.Disconnect();
+        ir_supported_=ir;
+        capture_demand_supported_=data[116]=='D'&&data[117]=='S'&&data[118]==1&&(data[119]&4);
+        if(capture_demand_supported_)link_mic::PhysicalMode=true;
         input_.assign(data.begin(),data.end()); last_input_=now; return true;
     })) { if (authenticated_) { if (peer_.SendStalled()) ++send_stalls_; else ++peer_closes_; } Drop(); return; }
     const auto now=Now();
+    if(authenticated_&&ir_supported_){
+        // This is also the host opt-in reply. A new receiver never sends IR
+        // messages to older hosts which do not recognize the capability bit.
+        if(now>=ir_lease_due_){const std::uint8_t lease=link_ir::HostMailbox.Lease(now);
+            if(!peer_.Queue(Type::IrLease,{&lease,1})){Drop();return;}ir_lease_due_=now+200'000;}
+        link_ir::Request request;
+        if(link_ir::HostMailbox.TakeRequest(request,now)){
+            Bytes body(6+request.bytes);for(unsigned i=0;i<4;++i)body[i]=std::uint8_t(request.id>>(8*i));body[4]=std::uint8_t(request.bytes);body[5]=std::uint8_t(request.bytes>>8);
+            std::copy_n(request.data.begin(),request.bytes,body.begin()+6);
+            if(!peer_.Queue(Type::IrRequest,body)){Drop();return;}
+        }
+    }
 #ifdef CEMUX_ALLY_CAMERA
+    if(authenticated_&&capture_demand_supported_){
+        const bool want=link_mic::HostBuffer.Requested();
+        if(microphone_wanted_!=int(want)||now>=microphone_demand_due_){
+            const std::uint8_t value=want;
+            if(!peer_.Queue(Type::MicWant,{&value,1})){Drop();return;}
+            microphone_wanted_=int(want);microphone_demand_due_=now+200'000;
+        }
+    }
     if (authenticated_ && camera_offered_) {
         const bool want=camera_test_ || link_camera::GuestReaders.load()>0;
-        if (want!=camera_wanted_) {
+        if (want!=camera_wanted_||(capture_demand_supported_&&now>=camera_demand_due_)) {
             const std::uint8_t value=want;
             if (!peer_.Queue(Type::CameraWant,{&value,1})) { Drop(); return; }
-            camera_wanted_=want;
+            camera_wanted_=want;camera_demand_due_=now+200'000;
             if (!want) link_camera::HostInbox.Clear();
         }
     }
 #endif
 #ifdef CEMUX_ALLY_AMIIBO
+    if(authenticated_&&nfc_demand_supported_&&now>=nfc_demand_due_){
+        const auto demand=link_nfc::HostDemand.Snapshot();
+        std::array<std::uint8_t,5> message{std::uint8_t(demand.wanted)};
+        for(unsigned i=0;i<4;++i)message[i+1]=std::uint8_t(demand.generation>>(8*i));
+        if(!peer_.Queue(Type::NfcWant,message)){Drop();return;}
+        nfc_demand_due_=now+200000;
+    }
+    if(authenticated_&&nfc_write_supported_){
+        link_nfc_write::Request request;
+        if(link_nfc_write::HostMailbox.TakeRequest(request,now)){
+            Bytes body(1072);for(unsigned i=0;i<4;++i){body[i]=std::uint8_t(request.id>>(i*8));body[4+i]=std::uint8_t(request.generation>>(i*8));}
+            std::copy(request.before.begin(),request.before.end(),body.begin()+8);
+            std::copy(request.after.begin(),request.after.end(),body.begin()+540);
+            if(!peer_.Queue(Type::PhysicalAmiiboWrite,SignedFigure(key_,nonce_,Type::PhysicalAmiiboWrite,body))){Drop();return;}
+        }
+    }
     if (authenticated_) {
         if (portal_watch_ && now>=portal_colors_due_) {
             const auto colors=link_amiibo::PortalLights.Snapshot(now/1000);

@@ -14,6 +14,10 @@ constexpr std::array SourceNames{L"A",L"B",L"X",L"Y",L"LB",L"RB",L"LT",L"RT",L"M
     L"D-pad Up",L"D-pad Down",L"D-pad Left",L"D-pad Right",L"Left Stick",L"Right Stick"};
 constexpr std::array TargetNames{L"A",L"B",L"X",L"Y",L"L",L"R",L"ZL",L"ZR",L"+",L"-",
     L"D-pad Up",L"D-pad Down",L"D-pad Left",L"D-pad Right",L"L Stick Click",L"R Stick Click"};
+// Cemu receives a virtual physical device, whose game actions remain remappable in Input Settings.
+constexpr std::array CemuTargetNames{L"South (default B)",L"East (default A)",L"West (default Y)",L"North (default X)",
+    L"L1",L"R1",L"L2",L"R2",L"Start / +",L"Back / -",L"D-pad Up",L"D-pad Down",
+    L"D-pad Left",L"D-pad Right",L"L Stick Click",L"R Stick Click"};
 constexpr std::array<unsigned,16> TargetBits{0x8000,0x4000,0x2000,0x1000,0x20,0x10,0x80,0x40,8,4,
     0x0200,0x0100,0x0800,0x0400,0x00040000,0x00020000};
 using Bindings=std::array<unsigned,16>;

@@ -1,6 +1,6 @@
-// Copyright Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
 #pragma once
 
@@ -22,6 +22,7 @@ struct LightSrc {
     alignas(16) Common::Vec3f spot_direction; // negated
     f32 dist_atten_bias;
     f32 dist_atten_scale;
+    s32 spot_atten_enable;
 };
 
 /**
@@ -61,9 +62,11 @@ struct FSUniformData {
     alignas(16) Common::Vec3f tex_lod_bias;
     alignas(16) Common::Vec4f tex_border_color[3];
     alignas(16) Common::Vec4f blend_color;
+    alignas(16) Common::Vec4f lighting_lut_scale[2]; // d0, d1, sp, fr, rr, rg, rb
+    alignas(16) Common::Vec4f tev_scale[3]; // Color and alpha multipliers of stages 2i and 2i+1
 };
 
-static_assert(sizeof(FSUniformData) == 0x530,
+static_assert(sizeof(FSUniformData) == 0x580,
               "The size of the UniformData does not match the structure in the shader");
 static_assert(sizeof(FSUniformData) < 16384,
               "UniformData structure must be less than 16kb as per the OpenGL spec");

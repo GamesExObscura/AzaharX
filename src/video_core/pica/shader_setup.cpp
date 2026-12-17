@@ -151,6 +151,11 @@ void ShaderSetup::DoProgramCodeFixup() {
     constexpr u64 SEGA_3D_CLASSICS_AFTER_BURNER = 0x188e959fbe31324d;
     constexpr u64 SEGA_3D_CLASSICS_COLLECTION_TB = 0x5954c8e4d13cdd86;
     constexpr u64 SEGA_3D_CLASSICS_COLLECTION_PD = 0x27496993b307355b;
+    // In Power Drift the first fixup adds the END at word 732. Re-uploading
+    // the same 707 words then hashes the original plus 26 trailing zeroes
+    // because biggest_program_size is a high-water mark. Recognize only this
+    // exact padded program, leaving other geometry shaders untouched.
+    constexpr u64 SEGA_3D_CLASSICS_COLLECTION_PD_RELOAD = 0xb3598f4604315585;
 
     const auto fix_3d_classics_common = [this](u32 offset_base, u32 mov_swizzle) {
         offset_base /= 4;
@@ -185,6 +190,7 @@ void ShaderSetup::DoProgramCodeFixup() {
         prepare_for_fixup();
         fix_3d_classics_common(0xAE0, 0xC);
     } break;
+    case SEGA_3D_CLASSICS_COLLECTION_PD_RELOAD:
     case SEGA_3D_CLASSICS_COLLECTION_PD: {
         prepare_for_fixup();
         fix_3d_classics_common(0xAF0, 0xC);

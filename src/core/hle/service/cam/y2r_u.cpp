@@ -525,7 +525,16 @@ void Y2R_U::StartConversion(Kernel::HLERequestContext& ctx) {
     system.Memory().RasterizerFlushVirtualRegion(conversion.dst.address, total_output_size,
                                                  Memory::FlushMode::FlushAndInvalidate);
 
-    HW::Y2R::PerformConversion(system.Memory(), conversion);
+    // An empty YUYV start can precede the first camera DMA. With no
+    // descriptors there is nothing to read or write. Preserve the normal
+    // completion notification without dereferencing address zero.
+    const bool empty_transfer = conversion.input_format == InputFormat::YUYV422_Interleaved &&
+                                !conversion.src_YUYV.address && !conversion.src_YUYV.image_size &&
+                                !conversion.src_YUYV.transfer_unit && !conversion.dst.address &&
+                                !conversion.dst.image_size && !conversion.dst.transfer_unit;
+    if (!empty_transfer) {
+        HW::Y2R::PerformConversion(system.Memory(), conversion);
+    }
 
     if (is_busy_conversion) {
         system.CoreTiming().RemoveEvent(completion_signal_event);

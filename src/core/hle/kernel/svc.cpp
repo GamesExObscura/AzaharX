@@ -1215,6 +1215,54 @@ Result SVC::CreateAddressArbiter(Handle* out_handle) {
     return current_process->handle_table.Create(out_handle, std::move(arbiter));
 }
 
+// Ridge Racer 3D (US), file loader completion. After the first request
+// is removed from a queue with three or more requests left, the game
+// sometimes records the second request as the tail. A subsequent append
+// overwrites its link and silently loses the remaining artwork/track loads.
+// Correct only that exact state at the loader's worker signal. Never change
+// payloads, request order, thread scheduling, or the on-disk game.
+static void CheckRidgeRacerFileQueue(Memory::MemorySystem& memory, const Process& process,
+                                     VAddr signal) {
+    constexpr u32 signal_offset = 0x1810;
+    constexpr u32 job_start = 0x40;
+    constexpr u32 job_bytes = 76;
+    constexpr u32 capacity = 80;
+    constexpr u32 link = 68;
+    if (signal < Memory::HEAP_VADDR + signal_offset || signal >= Memory::HEAP_VADDR_END ||
+        (signal & 3) != 0) {
+        return;
+    }
+    const VAddr queue = signal - signal_offset;
+    if (!memory.IsValidVirtualAddress(process, queue) ||
+        !memory.IsValidVirtualAddress(process, queue + 0x1000) ||
+        !memory.IsValidVirtualAddress(process, signal)) {
+        return;
+    }
+    const auto valid = [&](VAddr job) {
+        const u32 delta = job - (queue + job_start);
+        return delta < job_bytes * capacity && delta % job_bytes == 0 &&
+               memory.Read32(job + 60) == queue;
+    };
+    const VAddr head = memory.Read32(signal - 16);
+    const VAddr tail = memory.Read32(signal - 12);
+    if (!valid(head) || !valid(tail) || head == tail || memory.Read32(head + link) != tail) {
+        return;
+    }
+    VAddr current = tail;
+    for (u32 count = 2; count < capacity; ++count) {
+        const VAddr next = memory.Read32(current + link);
+        if (!valid(next)) {
+            return;
+        }
+        current = next;
+        if (memory.Read32(current + link) == 0) {
+            memory.Write32(signal - 12, current);
+            LOG_INFO(Kernel_SVC, "Ridge Racer 3D: preserved {} pending file requests", count - 1);
+            return;
+        }
+    }
+}
+
 /// Arbitrate address
 Result SVC::ArbitrateAddress(Handle handle, u32 address, u32 type, u32 value, s64 nanoseconds) {
     LOG_TRACE(Kernel_SVC, "called handle=0x{:08X}, address=0x{:08X}, type=0x{:08X}, value=0x{:08X}",
@@ -1223,6 +1271,13 @@ Result SVC::ArbitrateAddress(Handle handle, u32 address, u32 type, u32 value, s6
     std::shared_ptr<AddressArbiter> arbiter =
         kernel.GetCurrentProcess()->handle_table.Get<AddressArbiter>(handle);
     R_UNLESS(arbiter, ResultInvalidHandle);
+
+    if (type == static_cast<u32>(ArbitrationType::Signal) && GetReg(14) == 0x0032D4D0) {
+        const auto& process = kernel.GetCurrentProcess();
+        if (process->codeset && process->codeset->program_id == 0x0004000000035800ULL) {
+            CheckRidgeRacerFileQueue(memory, *process, address);
+        }
+    }
 
     // KERNEL_WAIT_DIAG: log all arbitrations — type 0 = signal (wake),
     // types 1-4 = wait variants — plus the current value at the address,

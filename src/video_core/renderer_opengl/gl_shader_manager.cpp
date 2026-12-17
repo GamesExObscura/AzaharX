@@ -1,6 +1,6 @@
-// Copyright Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Copyright 2022-2026 Citra Emulator Project / Azahar Emulator Project
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
 #include <algorithm>
 #include <array>
@@ -15,6 +15,7 @@
 #include <variant>
 #include "common/hacks/hack_manager.h"
 #include "common/hash.h"
+#include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/frontend/emu_window.h"
 #include "video_core/pica/shader_setup.h"
@@ -394,12 +395,17 @@ public:
     };
     std::unordered_map<GLuint, UploadedLighting> uploaded_lighting;
 
-    FSConfig MakeFragmentConfig(const Pica::RegsInternal& regs) const {
-        FSConfig config{regs};
+    void NormalizeFragmentConfig(FSConfig& config) const {
+        config.Normalize();
         if (dynamic_lighting && config.lighting.enable) {
             config.lighting.src_num.Assign(8);
             config.lighting.lights.fill({});
         }
+    }
+
+    FSConfig MakeFragmentConfig(const Pica::RegsInternal& regs) const {
+        FSConfig config{regs, false};
+        NormalizeFragmentConfig(config);
         return config;
     }
 
@@ -428,6 +434,8 @@ public:
     FixedGeometryShaders fixed_geometry_shaders;
 
     FragmentShaders fragment_shaders;
+    // Fragment shader of each register state, to prevent normalizing on every draw
+    std::unordered_map<u64, std::pair<u64, GLuint>> reg_hash_to_fs;
     std::unordered_map<u64, OGLProgram> program_cache;
     OGLPipeline pipeline;
     ShaderDiskCache disk_cache;
@@ -511,7 +519,7 @@ void ShaderProgramManager::UseTrivialGeometryShader() {
 
 void ShaderProgramManager::UseFragmentShader(const Pica::RegsInternal& regs,
                                              const Pica::Shader::UserConfig& user) {
-    const FSConfig fs_config = impl->MakeFragmentConfig(regs);
+    FSConfig fs_config{regs, false};
     impl->current_dynamic_lighting = impl->dynamic_lighting && fs_config.lighting.enable;
     if (impl->current_dynamic_lighting) {
         const Pica::Shader::LightConfig lighting{regs.lighting};
@@ -524,8 +532,16 @@ void ShaderProgramManager::UseFragmentShader(const Pica::RegsInternal& regs,
                 lighting.lights[light.num.Value()].two_sided_diffuse;
         }
     }
+    // Per-draw LM2 uniforms must be refreshed even for a register-cache hit.
+    const auto raw_hash = fs_config.Hash();
+    if (const auto it = impl->reg_hash_to_fs.find(raw_hash); it != impl->reg_hash_to_fs.end()) {
+        std::tie(impl->current.fs_hash, impl->current.fs) = it->second;
+        return;
+    }
+    impl->NormalizeFragmentConfig(fs_config);
     auto [hash, handle, result] =
         impl->fragment_shaders.Get(fs_config, user, impl->profile, impl->dynamic_lighting);
+    impl->reg_hash_to_fs.emplace(raw_hash, std::make_pair(hash, handle));
     impl->current.fs = handle;
     impl->current.fs_hash = hash;
     // Save FS to the disk cache if its a new shader
@@ -756,9 +772,19 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
     compilation_failed = false;
 
     std::size_t built_shaders = 0; // It doesn't have be atomic since it's used behind a mutex
+    // The worker contexts share one native window. Serialize only the
+    // platform bind/unbind calls on that surface, keeping compilation parallel.
+    std::mutex context_mutex;
     const auto LoadRawSepareble = [&](std::size_t begin, std::size_t end,
                                       Frontend::GraphicsContext* context = nullptr) {
-        const auto scope = context->Acquire();
+        {
+            std::scoped_lock lock(context_mutex);
+            context->MakeCurrent();
+        }
+        SCOPE_EXIT({
+            std::scoped_lock lock(context_mutex);
+            context->DoneCurrent();
+        });
         for (std::size_t i = begin; i < end; ++i) {
             if (stop_loading || compilation_failed) {
                 return;
@@ -822,31 +848,39 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
         }
     };
 
-    if (!strict_context_required) {
-        const std::size_t num_workers{std::max(1U, std::thread::hardware_concurrency())};
+    // A small cache after an application jump (e.g. Atooi Collection) can
+    // contain only two stages. When bucket_size is zero, only the final
+    // worker would compile anything. Use the current GL context instead of
+    // binding idle worker contexts to the same window during the reset.
+    const std::size_t num_workers{std::max(1U, std::thread::hardware_concurrency())};
+    if (!strict_context_required && load_raws_size > 2 && load_raws_size >= num_workers &&
+        num_workers > 1) {
         const std::size_t bucket_size{load_raws_size / num_workers};
         std::vector<std::unique_ptr<Frontend::GraphicsContext>> contexts(num_workers);
         std::vector<std::thread> threads(num_workers);
 
         emu_window.SaveContext();
         for (std::size_t i = 0; i < num_workers; ++i) {
-            const bool is_last_worker = i + 1 == num_workers;
-            const std::size_t start{bucket_size * i};
-            const std::size_t end{is_last_worker ? load_raws_size : start + bucket_size};
-
+            // Creating a shared context may temporarily change the current
+            // binding. Finish all creation before any worker binds one.
             // On some platforms the shared context has to be created from the GUI thread
             contexts[i] = emu_window.CreateSharedContext();
             // Release the context, so it can be immediately used by the spawned thread
             contexts[i]->DoneCurrent();
+        }
+        for (std::size_t i = 0; i < num_workers; ++i) {
+            const bool is_last_worker = i + 1 == num_workers;
+            const std::size_t start{bucket_size * i};
+            const std::size_t end{is_last_worker ? load_raws_size : start + bucket_size};
             threads[i] = std::thread(LoadRawSepareble, start, end, contexts[i].get());
         }
         for (auto& thread : threads) {
             thread.join();
         }
         emu_window.RestoreContext();
-    } else {
-        const auto dummy_context{std::make_unique<Frontend::GraphicsContext>()};
-        LoadRawSepareble(0, load_raws_size, dummy_context.get());
+    } else if (load_raws_size != 0) {
+        Frontend::GraphicsContext current_context;
+        LoadRawSepareble(0, load_raws_size, &current_context);
     }
 
     if (compilation_failed) {

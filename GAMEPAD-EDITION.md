@@ -1,3 +1,13 @@
+## Double Shot setup
+
+Double Shot starts **off**, so AzaharX uses its normal screens and local controls until you choose a device. This build ignores earlier host codes and device selections.
+
+Open **File > Double Shot > Set up/Pair GamePad...** and choose an option:
+
+- **Handheld PC** shows your PC address and a new code to enter in the Handheld PC app.
+- **GamePad** opens setup for the physical Wii U GamePad. Follow the symbols if pairing is needed. A GamePad that was already paired keeps its pairing, and no firmware update is needed.
+- **Turn off Double Shot** restores the local controller and both screens, without restarting your game or asking for confirmation. You can select a device again later.
+
 # Set up a physical Wii U GamePad
 
 Hardware: a Wii U GamePad, Waveshare ESP32-C5-Zero, USB data cable, and a Windows x64 PC. Connect the C5 to the PC; its Wi-Fi link connects directly to the GamePad. The PC can use Ethernet. Keep the release folder extracted and together.

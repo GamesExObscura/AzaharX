@@ -332,6 +332,7 @@ ResultStatus AppLoader_NCCH::Load(std::shared_ptr<Kernel::Process>& process) {
         result = update_ncch.Load();
         if (result == ResultStatus::Success) {
             overlay_ncch = &update_ncch;
+            LOG_INFO(Loader, "Mounted game update {:016X}", update_tid);
         }
     }
 

@@ -168,6 +168,14 @@ Result OnlineService::UnregisterTask(const u32 size, Kernel::MappedBuffer& buffe
     std::string task_id(size, 0);
     buffer.Read(task_id.data(), 0, size);
     if (task_id_list.erase(task_id) == 0) {
+        // Heroes of Ruin (USA) cancels its notification task even on a
+        // fresh offline profile when the player declines SpotPass. The game
+        // treats "absent" as fatal. Removing this already absent task is
+        // a no-op. Do not create a registration or change opt-out state.
+        if (program_id == 0x0004000000075100ULL && task_id == std::string_view("IMAHERO\0", 8)) {
+            LOG_INFO(Service_BOSS, "Heroes of Ruin: notification task already absent");
+            return ResultSuccess;
+        }
         LOG_WARNING(Service_BOSS, "TaskId '{}' not in list", task_id);
         return {ErrCodes::TaskNotFound, ErrorModule::BOSS, ErrorSummary::InvalidState,
                 ErrorLevel::Status};

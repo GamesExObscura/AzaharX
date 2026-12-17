@@ -301,7 +301,18 @@ void Module::Interface::StopCapture(Kernel::HLERequestContext& ctx) {
     if (port_select.IsValid()) {
         for (int i : port_select) {
             if (cam->ports[i].is_busy) {
+                auto& port = cam->ports[i];
+                // Face Racers (USA) restarts capture before its first 128x128
+                // transfer completes and waits on the same receive request.
+                const bool rearm = port.is_receiving && port.dest_process &&
+                                   port.dest_process->codeset &&
+                                   port.dest_process->codeset->program_id == 0x0004000000037200ULL &&
+                                   port.dest && port.dest_size == 128 * 128 * 2;
                 cam->CancelReceiving(i);
+                if (rearm) {
+                    port.is_pending_receiving = true;
+                    LOG_INFO(Service_CAM, "Face Racers: keeping the pending photo transfer");
+                }
                 cam->cameras[cam->ports[i].camera_id].impl->StopCapture();
                 cam->ports[i].is_busy = false;
             } else {

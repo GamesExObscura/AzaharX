@@ -10,5 +10,5 @@ bool VerifyDisplayHandoff();
 bool VerifyInputMapping();
 bool VerifyCameraRouting();
 void InstallHost(QMenu& file, QMenu& tools, QWidget& owner, Core::System& system,
-                 std::function<void()> presentation_changed);
+                 std::function<void(bool)> presentation_changed);
 }

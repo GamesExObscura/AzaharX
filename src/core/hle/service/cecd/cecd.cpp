@@ -31,6 +31,20 @@ SERVICE_CONSTRUCT_IMPL(Service::CECD::Module)
 SERIALIZE_EXPORT_IMPL(Service::CECD::Module)
 SERIALIZE_EXPORT_IMPL(Service::CECD::Module::SessionData)
 
+#ifdef AX_PRIVATE_PROBE
+#include <cstdio>
+#include <cstdlib>
+namespace {
+[[noreturn]] void BlockRegistration(int line) {
+    std::fprintf(stderr,"Guard at %d: ",line);
+    std::fputs("STREETPASS BLOCKED before mailbox creation. Review input route.\n",stderr);
+    std::fflush(nullptr);
+    std::_Exit(76);
+#define StopRegistration() BlockRegistration(__LINE__)
+}
+}
+#endif
+
 namespace Service::CECD {
 
 template <class Archive>
@@ -61,6 +75,15 @@ void Module::Interface::Open(Kernel::HLERequestContext& ctx) {
     mode.write_flag.Assign(1);
     mode.create_flag.Assign(1);
 
+#ifdef AX_PRIVATE_PROBE
+    if ((open_mode.create || open_mode.write) && path_type!=CecDataPathType::MboxList &&
+        path_type!=CecDataPathType::RootDir) {
+        std::fprintf(stderr,"StreetPass directory or file %u, mode %u\n",
+                     static_cast<u32>(path_type), open_mode.raw);
+        StopRegistration();
+    }
+    mode.create_flag.Assign(0);
+#endif
     SessionData* session_data = GetSessionData(ctx.Session());
     session_data->ncch_program_id = ncch_program_id;
     session_data->open_mode.raw = open_mode.raw;
@@ -342,6 +365,29 @@ void Module::Interface::Write(Kernel::HLERequestContext& ctx) {
     auto& read_buffer = rp.PopMappedBuffer();
 
     SessionData* session_data = GetSessionData(ctx.Session());
+#ifdef AX_PRIVATE_PROBE
+    // Cleaning up an empty mailbox list after declining is allowed.
+    if (session_data->data_path_type != CecDataPathType::MboxList || read_buffer_size != sizeof(CecMBoxListHeader)) {
+        // A title might try clearing an old registration on save creation. Deny
+        // the write even when the request does not represent a registration.
+        std::fprintf(stderr, "CEC write denied in private profile, type %u, size %u\n",
+                     static_cast<u32>(session_data->data_path_type), read_buffer_size);
+        IPC::RequestBuilder denied=rp.MakeBuilder(1,2);
+        denied.Push(Result(ErrorDescription::NoData, ErrorModule::CEC, ErrorSummary::NotFound,
+                           ErrorLevel::Status));
+        denied.PushMappedBuffer(read_buffer);
+        return;
+    }
+    CecMBoxListHeader list{};
+    read_buffer.Read(reinterpret_cast<u8*>(&list), 0, sizeof(list));
+    if (list.num_boxes != 0) {
+        // Keep the unattended profile empty and tell the caller its request was refused.
+        std::fprintf(stderr,"CEC registration denied: nonempty list in anonymous test profile.\n");
+        IPC::RequestBuilder denied=rp.MakeBuilder(1,2);
+        denied.Push(Result(ErrorDescription::NoData,ErrorModule::CEC,ErrorSummary::NotFound,ErrorLevel::Status));
+        denied.PushMappedBuffer(read_buffer);return;
+    }
+#endif
     LOG_DEBUG(Service_CECD,
               "SessionData: ncch_program_id={:#010x}, data_path_type={:#04x}, "
               "path={}, open_mode: raw={:#x}, unknown={}, read={}, write={}, create={}, check={}",
@@ -385,6 +431,9 @@ void Module::Interface::Write(Kernel::HLERequestContext& ctx) {
 }
 
 void Module::Interface::WriteMessage(Kernel::HLERequestContext& ctx) {
+#ifdef AX_PRIVATE_PROBE
+    StopRegistration();
+#endif
     IPC::RequestParser rp(ctx);
     const u32 ncch_program_id = rp.Pop<u32>();
     const bool is_outbox = rp.Pop<bool>();
@@ -455,6 +504,9 @@ void Module::Interface::WriteMessage(Kernel::HLERequestContext& ctx) {
 }
 
 void Module::Interface::WriteMessageWithHMAC(Kernel::HLERequestContext& ctx) {
+#ifdef AX_PRIVATE_PROBE
+    StopRegistration();
+#endif
     IPC::RequestParser rp(ctx);
     const u32 ncch_program_id = rp.Pop<u32>();
     const bool is_outbox = rp.Pop<bool>();
@@ -593,22 +645,37 @@ void Module::Interface::SetData(Kernel::HLERequestContext& ctx) {
     const u32 option = rp.Pop<u32>();
     auto& read_buffer = rp.PopMappedBuffer();
 
-    if (option == 2 && buffer_size > 0) { // update obindex?
+    // Early StreetPass clients call SetData(title, 0, 0) to initialize
+    // the outbox index, then read it back immediately. An empty index
+    // still has a header. A zero-length file causes repeated registration.
+    const bool initialize_index = option == 0 && buffer_size == 0;
+    if (initialize_index || (option == 2 && buffer_size > 0)) {
         FileSys::Path path(
             cecd->GetCecDataPathTypeAsString(CecDataPathType::OutboxIndex, ncch_program_id).data());
         FileSys::Mode mode;
         mode.write_flag.Assign(1);
+#ifdef AX_PRIVATE_PROBE
+        // Some titles call SetData even after choosing No. Never create
+        // an index or write to a mailbox in the private test frontend.
+        mode.create_flag.Assign(0);
+#else
         mode.create_flag.Assign(1);
+#endif
 
         auto file_result = cecd->cecd_system_save_data_archive->OpenFile(path, mode);
         if (file_result.Succeeded()) {
+#ifdef AX_PRIVATE_PROBE
+            StopRegistration();
+#endif
             auto file = std::move(file_result).Unwrap();
-            std::vector<u8> buffer(buffer_size);
-            read_buffer.Read(buffer.data(), 0, buffer_size);
-
-            cecd->CheckAndUpdateFile(CecDataPathType::OutboxIndex, ncch_program_id, buffer);
-
-            file->Write(0, buffer.size(), true, false, buffer.data());
+            if (!initialize_index || file->GetSize() == 0) {
+                std::vector<u8> buffer(std::max<std::size_t>(sizeof(CecOBIndexHeader), buffer_size));
+                if (buffer_size != 0) {
+                    read_buffer.Read(buffer.data(), 0, buffer_size);
+                }
+                cecd->CheckAndUpdateFile(CecDataPathType::OutboxIndex, ncch_program_id, buffer);
+                file->Write(0, buffer.size(), true, false, buffer.data());
+            }
             file->Close();
         }
     }
@@ -643,7 +710,11 @@ void Module::Interface::ReadData(Kernel::HLERequestContext& ctx) {
         buffer = {true}; // Eula agreed
         break;
     case CecSystemInfoType::ParentControl:
+#ifdef AX_PRIVATE_PROBE
+        buffer = {true}; // Keep StreetPass restricted in unattended tests.
+#else
         buffer = {false}; // No parent control
+#endif
         break;
     default:
         LOG_ERROR(Service_CECD, "Unknown system info type={:#x}", info_type);
@@ -735,6 +806,26 @@ void Module::Interface::OpenAndWrite(Kernel::HLERequestContext& ctx) {
     rp.PopPID();
     auto& read_buffer = rp.PopMappedBuffer();
 
+#ifdef AX_PRIVATE_PROBE
+    // A disabled StreetPass profile can still receive a cleanup request
+    // on boot. Reject attempts to write title data before touching disk.
+    bool allow_list = path_type == CecDataPathType::MboxList &&
+                      buffer_size == sizeof(CecMBoxListHeader);
+    if (allow_list) {
+        CecMBoxListHeader list{};
+        read_buffer.Read(reinterpret_cast<u8*>(&list), 0, sizeof(list));
+        allow_list = list.num_boxes == 0;
+    }
+    if (!allow_list) {
+        std::fprintf(stderr, "StreetPass refused CEC file type %u size %u\n",
+                     static_cast<u32>(path_type),buffer_size);
+        IPC::RequestBuilder denied = rp.MakeBuilder(1, 2);
+        denied.Push(Result(ErrorDescription::NotAuthorized, ErrorModule::CEC, ErrorSummary::NotFound,
+                           ErrorLevel::Status));
+        denied.PushMappedBuffer(read_buffer);
+        return;
+    }
+#endif
     FileSys::Path path(cecd->GetCecDataPathTypeAsString(path_type, ncch_program_id).data());
     FileSys::Mode mode;
     mode.write_flag.Assign(1);

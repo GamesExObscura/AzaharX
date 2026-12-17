@@ -1215,7 +1215,13 @@ void GMainWindow::ConnectMenuEvents() {
     });
 #ifdef DOUBLE_SHOT_PRIVATE
     DoubleShot::InstallHost(*ui->menu_File, *ui->menu_Tools, *this, system,
-                           [this] { UpdateSecondaryWindowVisibility(); });
+                           [this](bool restoring_local) {
+                               if (restoring_local) {
+                                   SyncMenuUISettings();
+                                   config->Save();
+                               }
+                               UpdateSecondaryWindowVisibility();
+                           });
     auto* start_home = ui->menu_File->addAction(tr("Start in HOME Menu"));
     start_home->setCheckable(true);
     start_home->setChecked(UISettings::values.start_in_home_menu.GetValue());

@@ -15,12 +15,15 @@
 #include <thread>
 #include <QAction>
 #include <QApplication>
+#include <QCryptographicHash>
 #include <QFile>
+#include <QFileInfo>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
 #include <QSaveFile>
 #include <QTimer>
+#include <QTemporaryDir>
 #include "AllyLan.h"
 #include "PrivateGamePadHost.h"
 #include "GamePadDeviceChoiceQt.h"
@@ -44,15 +47,55 @@
 #include "citra_qt/camera/double_shot_camera.h"
 #include "input_common/double_shot_input.h"
 #include "citra_qt/double_shot_host.h"
+#include "citra_qt/configuration/config.h"
 
 namespace DoubleShot {
 namespace {
 namespace wire = gamepad::ally;
 namespace nfc = gamepad::link_amiibo;
 
+// A normal Windows install can share the emulator user directory with other
+// copies. Scope the new connection records to this installation. Keep the
+// existing user directory for read-only program folders and portable profiles.
+QString ConnectionPrefix() {
+    const auto location = QCoreApplication::applicationDirPath().toCaseFolded().toUtf8();
+    const auto id = QCryptographicHash::hash(location, QCryptographicHash::Sha256).toHex().left(32);
+    return QString::fromStdString(FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir)) +
+           QStringLiteral("azaharx-connection-") + QString::fromLatin1(id);
+}
+
 QString PairingPath() {
-    return QString::fromStdString(FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir))+
-           QStringLiteral("double-shot-azaharx.key");
+    return ConnectionPrefix() + QStringLiteral(".key");
+}
+
+QString DeviceChoicePath() {
+    return ConnectionPrefix() + QStringLiteral(".txt");
+}
+
+bool SelectedGamePad(const QString& path) {
+    QFile choice(path);
+    return choice.open(QIODevice::ReadOnly) && choice.size() <= 32 &&
+           choice.readAll().trimmed() == "gamepad";
+}
+
+void SaveDeviceChoice(const QString& path, bool gamepad, bool disabled = false) {
+    QSaveFile file(path);
+    const QByteArray mode = disabled ? "off\n" : gamepad ? "gamepad\n" : "handheld\n";
+    if (!file.open(QIODevice::WriteOnly) || file.write(mode) != mode.size() || !file.commit())
+        throw std::runtime_error("Could not save the Double Shot device for this AzaharX profile");
+}
+
+bool AutoGamePad() {
+    return SelectedGamePad(DeviceChoicePath()) && doubleshot::desktop::Enabled(1);
+}
+
+// GamePad Edition can connect locally before the C5 is attached. Its receiver
+// only sends reports with the physical output flag while the bridge is enabled
+// and the link is ready. Handheld PC clients still use the original handshake.
+bool ReceiverOutputReady(bool physical_session, std::span<const std::uint8_t> report) {
+    constexpr std::uint8_t physical_output = 0x08;
+    return !physical_session || (gamepad::link_state::Present(report) &&
+                        (report[gamepad::link_state::Offset + 3] & physical_output));
 }
 
 wire::Key LoadOrCreateKey() {
@@ -162,9 +205,82 @@ private:
     unsigned phase{};
 };
 
+// Keep the local profile by name. Profile indices change when users add,
+// remove or reorder profiles. Never write a remote mapping over a local one.
+bool RemoteProfile(const Settings::InputProfile& profile) {
+    const auto remote=[](const std::string& binding) {
+        return binding.find("engine:double_shot") != std::string::npos;
+    };
+    return profile.name == AllyProfileName || profile.name == "Double Shot" ||
+           std::ranges::all_of(profile.buttons, remote) ||
+           (remote(profile.motion_device) && remote(profile.touch_device));
+}
+
+std::string LastLocalName() {
+    QFile file(DeviceChoicePath() + QStringLiteral(".local-profile"));
+    if (!file.open(QIODevice::ReadOnly) || file.size() > 4096) return {};
+    return file.readAll().toStdString();
+}
+
+void RememberLocal(const std::string& name) {
+    QSaveFile file(DeviceChoicePath() + QStringLiteral(".local-profile"));
+    if (file.open(QIODevice::WriteOnly) &&
+        file.write(name.data(), static_cast<qint64>(name.size())) == static_cast<qint64>(name.size()))
+        file.commit();
+}
+
+bool LoadLocalProfile(const std::string& name) {
+    auto& values=Settings::values;
+    if (!RemoteProfile(values.current_input_profile)) return false;
+    auto& profiles=values.input_profiles;
+    auto local=std::ranges::find_if(profiles,[&](const auto& p){
+        return p.name==name && !RemoteProfile(p);
+    });
+    if (local==profiles.end()) local=std::ranges::find_if_not(profiles, RemoteProfile);
+    if (local==profiles.end()) {
+        // A profile imported from a remote-only installation needs real
+        // keyboard, mouse and touch bindings. Keep the remote profile intact.
+        auto fresh=values.current_input_profile;
+        fresh.name="Local controls";
+        for (std::size_t i=0;i<fresh.buttons.size();++i)
+            fresh.buttons[i]=InputCommon::GenerateKeyboardParam(QtConfig::default_buttons[i]);
+        for (std::size_t i=0;i<fresh.analogs.size();++i) {
+            const auto& keys=QtConfig::default_analogs[i];
+            fresh.analogs[i]=InputCommon::GenerateAnalogParamFromKeys(
+                keys[0],keys[1],keys[2],keys[3],keys[4],0.5f);
+        }
+        fresh.motion_device="engine:motion_emu,update_period:100,sensitivity:0.01,tilt_clamp:90.0";
+        fresh.touch_device="engine:emu_window";
+        fresh.controller_touch_device.clear();
+        fresh.use_touchpad=false;
+        fresh.use_touch_from_button=false;
+        fresh.touch_from_button_map_index=0;
+        profiles.push_back(std::move(fresh));
+        local=std::prev(profiles.end());
+    }
+    Settings::LoadProfile(static_cast<int>(local-profiles.begin()));
+    return true;
+}
+
+bool LoadGamePadProfile() {
+    const auto& profiles=Settings::values.input_profiles;
+    if (RemoteProfile(Settings::values.current_input_profile)) return false;
+    const auto pad=std::ranges::find(profiles,AllyProfileName,&Settings::InputProfile::name);
+    if (pad==profiles.end()) return false;
+    Settings::LoadProfile(static_cast<int>(pad-profiles.begin()));
+    return true;
+}
+
+bool RestoreBothScreens() {
+    if (Settings::values.layout_option.GetValue()!=Settings::LayoutOption::SingleScreen)
+        return false;
+    Settings::values.layout_option=Settings::LayoutOption::Default;
+    return true;
+}
+
 class Controller final : public QObject {
 public:
-    Controller(QWidget& owner_,Core::System& system_,std::function<void()> changed)
+    Controller(QWidget& owner_,Core::System& system_,std::function<void(bool)> changed)
         : QObject(&owner_),owner(owner_),system(system_),presentation_changed(std::move(changed)) {}
     ~Controller() override { Stop(false); }
     void Stop(bool notify = true) {
@@ -172,20 +288,39 @@ public:
         worker.request_stop();
         if (worker.joinable()) worker.join();
         running=false;
-        doubleshot::desktop::Withdraw(1);
+        if (gamepad_session) doubleshot::desktop::UnregisterApplication(1);
+        gamepad_session = false;
         smoke_camera.reset();
         Reset();
         if (notify) UpdatePresentation();
         LOG_INFO(Frontend, "Double Shot: PC presentation remote_top_only={} restored_bottom={}",
                  PcRemoteFrames.load(), PcRestoredFrames.load());
     }
-    void Start(const QByteArray& loopback_code = {}, bool /*from_launcher*/ = false,
+    void TurnOff() {
+        SaveDeviceChoice(DeviceChoicePath(),false,true);
+        Stop(false);
+        pc_bottom_remote=false;
+        temporary_pad_profile=false;
+        const bool profile_changed=LoadLocalProfile(local_name);
+        const bool layout_changed=RestoreBothScreens();
+        if (system.IsPoweredOn() && (profile_changed || layout_changed)) system.ApplySettings();
+        presentation_changed(true);
+        for (auto* details:owner.findChildren<QMessageBox*>(QStringLiteral("DoubleShotConnectionDetails")))
+            details->close();
+    }
+    bool UsingGamePad() const { return running && gamepad_session; }
+    void Start(const QByteArray& loopback_code = {}, bool use_gamepad = false,
                bool show_connection = true) {
         if (running) return;
         const bool loopback_test = !loopback_code.isEmpty();
+        if (!loopback_test && !RemoteProfile(Settings::values.current_input_profile)) {
+            local_name=Settings::values.current_input_profile.name;
+            RememberLocal(local_name);
+        }
         auto ip=QStringLiteral("127.0.0.1");
-        if(!loopback_test&&doubleshot::desktop::Enabled(1))ip=QString::fromLatin1(doubleshot::desktop::Addresses[1]);
-        if (!loopback_test&&!doubleshot::desktop::Enabled(1)) {
+        gamepad_session = !loopback_test && use_gamepad;
+        if (gamepad_session) ip = QString::fromLatin1(doubleshot::desktop::Addresses[1]);
+        if (!loopback_test && !gamepad_session) {
             const auto addresses=LanAddresses();
             if (const auto manual=qEnvironmentVariable("DOUBLE_SHOT_BIND").trimmed();!manual.isEmpty()) {
                 ip=manual;
@@ -213,10 +348,11 @@ public:
                 smoke_camera->StartCapture();
             }
             running=true;
-            worker=std::jthread([this, host=std::move(host)](std::stop_token stop) {
+            worker=std::jthread([this, physical=gamepad_session, host=std::move(host)](std::stop_token stop) {
                 try {
                     const std::uint8_t mode=wire::AzaharHostMode;
                     Sender sender;
+                    bool paired=false;
                     bool sent_picture=false;
                     bool stream_state_supported=false;
                     std::optional<bool> announced_stream_state;
@@ -229,9 +365,10 @@ public:
                                 LOG_WARNING(Frontend,"Double Shot: connection code rejected ({} total)",reported_denials);
                         }
                         if (host->Ready()) {
-                            if (!Connected) {
+                            if (!paired) {
                                 if (!host->Publish(wire::Type::HostMode,{&mode,1})) { host->Drop(); continue; }
-                                Connected=true;
+                                paired=true;
+                                Connected=ReceiverOutputReady(physical, {});
                                 sent_picture=false;
                                 stream_state_supported=false;
                                 announced_stream_state.reset();
@@ -240,7 +377,16 @@ public:
                             auto input=host->TakeInput();
                             if (!input.empty()) {
                                 stream_state_supported |= gamepad::link_state::StreamState(input);
-                                PutInput(input);
+                                const bool available = ReceiverOutputReady(physical, input);
+                                if (!available && Connected) {
+                                    Reset();
+                                    gamepad::link_mic::HostBuffer.Clear();
+                                    sender.ResetPhase();
+                                    sent_picture=false;
+                                } else if (available) {
+                                    Connected=true;
+                                    PutInput(input);
+                                }
                             }
                             const bool active=MediaActive.load();
                             if (stream_state_supported && announced_stream_state!=active) {
@@ -253,12 +399,13 @@ public:
                                 gamepad::link_mic::HostBuffer.Clear();
                                 LOG_INFO(Frontend,"Double Shot: media {}",active?"active":"idle; connection preserved");
                             }
-                            if (active) sender.Sound(*host);
-                            if (active && sender.Picture(*host) && !sent_picture) {
+                            if (active && Connected) sender.Sound(*host);
+                            if (active && Connected && sender.Picture(*host) && !sent_picture) {
                                 sent_picture=true;
                                 LOG_INFO(Frontend,"Double Shot: first 3DS bottom-screen frame queued");
                             }
-                        } else if (Connected) {
+                        } else if (paired) {
+                            paired=false;
                             Reset(); gamepad::link_mic::HostBuffer.Clear();
                             LOG_INFO(Frontend,"Double Shot: receiver disconnected");
                         }
@@ -274,7 +421,7 @@ public:
                 address=ip;
                 code=direct_code;
                 LOG_INFO(Frontend,"Double Shot: direct hexadecimal code round-trip verified; saved host key unchanged");
-                if(doubleshot::desktop::Enabled(1)){
+                if (gamepad_session) {
                     doubleshot::desktop::RegisterApplication(1);doubleshot::desktop::Publish(1,direct_code.toStdString());
                     if(!doubleshot::desktop::OpenReceiver(show_connection))throw std::runtime_error("Private Double Shot folder is missing beside the emulator folders");
                 }else if (show_connection) ShowConnection();
@@ -284,14 +431,14 @@ public:
             LOG_ERROR(Frontend,"Double Shot: could not start on {}: {}",ip.toStdString(),error.what());
             if (loopback_test) {
                 qWarning("Double Shot loopback: %s", error.what());
-            } else {
+            } else if (!use_gamepad || show_connection) {
                 QMessageBox::warning(&owner,tr("Double Shot"),QString::fromUtf8(error.what()));
             }
         }
     }
     void ShowConnection() {
         if (!running || code.isEmpty()) return;
-        if(doubleshot::desktop::Enabled(1)){doubleshot::desktop::OpenReceiver(true);return;}
+        if (UsingGamePad()) { doubleshot::desktop::OpenReceiver(true); return; }
         auto* details=new QMessageBox(QMessageBox::Information,tr("Double Shot for AzaharX"),
             tr("Host IP: %1\nCode: %2")
                 .arg(address,code),QMessageBox::Ok,&owner);
@@ -304,7 +451,7 @@ public:
     }
     void Poll() {
         UpdatePresentation();
-        if(!running||!doubleshot::desktop::Enabled(1)||!system.IsPoweredOn())gamepad::link_nfc::HostDemand.Stop();
+        if(!UsingGamePad()||!system.IsPoweredOn())gamepad::link_nfc::HostDemand.Stop();
         else {
             std::unique_lock lock(system.Kernel().GetHLELock(),std::try_to_lock);
             // An unavailable lock is not evidence that a scan stopped.
@@ -339,7 +486,17 @@ private:
         const bool connected = Connected;
         if (connected == pc_bottom_remote) return;
         pc_bottom_remote = connected;
-        presentation_changed();
+        bool profile_changed=false;
+        if (connected && UsingGamePad() && !RemoteProfile(Settings::values.current_input_profile)) {
+            local_name=Settings::values.current_input_profile.name;
+            RememberLocal(local_name);
+            temporary_pad_profile=profile_changed=LoadGamePadProfile();
+        } else if (!connected && temporary_pad_profile) {
+            temporary_pad_profile=false;
+            profile_changed=LoadLocalProfile(local_name);
+        }
+        if (profile_changed && system.IsPoweredOn()) system.ApplySettings();
+        presentation_changed(false);
         LOG_INFO(Frontend, "Double Shot: PC bottom screen {}",
                  connected ? "handed to receiver" : "restored to saved layout");
     }
@@ -390,8 +547,11 @@ private:
     }
     QWidget& owner;
     Core::System& system;
-    std::function<void()> presentation_changed;
+    std::function<void(bool)> presentation_changed;
+    bool gamepad_session{};
     bool pc_bottom_remote{};
+    bool temporary_pad_profile{};
+    std::string local_name=LastLocalName();
     std::jthread worker;
     std::unique_ptr<Camera::CameraInterface> smoke_camera;
     QString address, code;
@@ -474,6 +634,30 @@ bool VerifyInputMapping() {
               stale_gyro.x==0 && stale_gyro.y==0 && stale_gyro.z==0;
     Reset();
     passed &= !home->GetStatus() && !std::get<2>(touch->GetStatus());
+    const auto original=Settings::values.input_profiles;
+    const auto active=Settings::values.current_input_profile;
+    const auto active_index=Settings::values.current_input_profile_index;
+    Settings::InputProfile keyboard{},local{};
+    keyboard.name="Default"; keyboard.buttons[0]="engine:keyboard,code:65";
+    local.name="Local SDL"; local.buttons[0]="engine:sdl,button:6";
+    Settings::values.input_profiles={keyboard,local};
+    Settings::LoadProfile(1);
+    InstallProfile();
+    passed &= LoadGamePadProfile() && RemoteProfile(Settings::values.current_input_profile);
+    passed &= LoadLocalProfile(local.name) && Settings::values.current_input_profile_index==1 &&
+              Settings::values.current_input_profile.buttons[0]==local.buttons[0];
+    passed &= !LoadLocalProfile("Default");
+    passed &= LoadGamePadProfile() && LoadLocalProfile("Missing") &&
+              Settings::values.current_input_profile.name=="Default";
+    passed &= LoadGamePadProfile();
+    Settings::values.input_profiles={Settings::values.current_input_profile};
+    Settings::LoadProfile(0);
+    passed &= LoadLocalProfile("Missing") && Settings::values.input_profiles.size()==2 &&
+              Settings::values.current_input_profile.touch_device=="engine:emu_window" &&
+              Settings::values.current_input_profile.buttons[0].find("engine:keyboard")!=std::string::npos;
+    Settings::values.input_profiles=original;
+    Settings::values.current_input_profile=active;
+    Settings::values.current_input_profile_index=active_index;
     UnregisterInput();
     qInfo("Double Shot input mapping, horizontal direction, HOME, touch and stale/disconnect: %s",passed?"PASS":"FAIL");
     return passed;
@@ -483,6 +667,12 @@ bool VerifyCameraRouting() {return CheckCameraRouting();}
 
 bool VerifyDisplayHandoff() {
     bool passed = true;
+    const auto original_layout=Settings::values.layout_option.GetValue();
+    Settings::values.layout_option=Settings::LayoutOption::SingleScreen;
+    passed &= RestoreBothScreens() && Settings::values.layout_option.GetValue()==Settings::LayoutOption::Default;
+    Settings::values.layout_option=Settings::LayoutOption::SeparateWindows;
+    passed &= !RestoreBothScreens() && Settings::values.layout_option.GetValue()==Settings::LayoutOption::SeparateWindows;
+    Settings::values.layout_option=original_layout;
     const auto same = [](const auto& a, const auto& b) {
         return a.width == b.width && a.height == b.height &&
                a.top_screen_enabled == b.top_screen_enabled &&
@@ -505,8 +695,35 @@ bool VerifyDisplayHandoff() {
             passed &= same(PcPresentationLayout(hybrid, false), hybrid);
         }
     }
+    QTemporaryDir profile;
+    if (!profile.isValid()) return false;
+    const auto legacy = profile.filePath(QStringLiteral("double-shot-device.txt"));
+    SaveDeviceChoice(legacy, true);
+    const auto local = profile.filePath(QFileInfo(DeviceChoicePath()).fileName());
+    passed &= legacy != local && !PairingPath().endsWith(QStringLiteral("double-shot-azaharx.key"));
+    passed &= !SelectedGamePad(local);
+    SaveDeviceChoice(local, true);
+    passed &= SelectedGamePad(local);
+    SaveDeviceChoice(local, false);
+    passed &= !SelectedGamePad(local);
+    SaveDeviceChoice(local, true);
+    SaveDeviceChoice(local, false, true);
+    passed &= !SelectedGamePad(local);
     const auto separate = Layout::SeparateWindowsLayout(640, 480, true, false);
-    Connected = true;
+    const auto normal = Layout::DefaultFrameLayout(400,480,false,false);
+    std::array<std::uint8_t,128> report{};
+    gamepad::link_state::Write(report.data(),false);
+    passed &= normal.top_screen_enabled && normal.bottom_screen_enabled;
+    passed &= !ReceiverOutputReady(true, {}) && !ReceiverOutputReady(true, report);
+    Connected = ReceiverOutputReady(true, report);
+    passed &= ShowPcSecondaryWindow() && same(PcPresentationLayout(normal, Connected), normal);
+    report[119] |= 0x0c;
+    Connected = ReceiverOutputReady(true, report);
+    passed &= !ShowPcSecondaryWindow() && !PcPresentationLayout(normal, Connected).bottom_screen_enabled;
+    gamepad::link_state::Write(report.data(),false);
+    Connected = ReceiverOutputReady(true, report);
+    passed &= ShowPcSecondaryWindow() && same(PcPresentationLayout(normal, Connected), normal);
+    Connected = ReceiverOutputReady(false, {});
     passed &= !ShowPcSecondaryWindow();
     Connected = false;
     passed &= ShowPcSecondaryWindow() && same(PcPresentationLayout(separate, false), separate);
@@ -514,30 +731,51 @@ bool VerifyDisplayHandoff() {
 }
 
 void InstallHost(QMenu& file,QMenu& tools,QWidget& owner,Core::System& system,
-                 std::function<void()> presentation_changed) {
+                 std::function<void(bool)> presentation_changed) {
     InstallProfile();
+    // If the previous process closed with a temporary GamePad profile,
+    // restore the keyboard/controller while waiting for the next real link.
+    QFile saved(DeviceChoicePath());
+    if (saved.open(QIODevice::ReadOnly) && saved.size()<=32) {
+        const auto name=saved.readAll().trimmed();
+        if (name=="off" || name=="gamepad") LoadLocalProfile(LastLocalName());
+    } else if (RemoteProfile(Settings::values.current_input_profile)) {
+        // An imported remote-only profile must not take local input on first launch.
+        LoadLocalProfile({});
+    }
     InstallCameraRouting();
     auto* menu=file.addMenu(QObject::tr("Double Shot"));
     menu->setObjectName(QStringLiteral("DoubleShotMenu"));
     auto* control=new Controller(owner,system,std::move(presentation_changed));
     const auto pair_gamepad=[control]{
         try{
-            if(!doubleshot::desktop::Enabled(1)||!control->running){
-                control->Stop();doubleshot::desktop::SetMode(1,true);control->Start({},true,true);
+            if (!control->UsingGamePad()) {
+                control->Stop();
+                doubleshot::desktop::SetMode(1,true);
+                control->Start({},true,true);
+                if (!control->UsingGamePad()) return;
             }else if(!doubleshot::desktop::OpenReceiver(true)){
                 throw std::runtime_error("DoubleShot GamePad Edition was not found. Place its release folder beside the emulator folder, or run its firmware installer once.");
             }
+            SaveDeviceChoice(DeviceChoicePath(), true);
         }catch(const std::exception& e){QMessageBox::warning(nullptr,QObject::tr("Double Shot"),QString::fromUtf8(e.what()));}
     };
     auto* setup=menu->addAction(QObject::tr("Set up/Pair GamePad..."));
     setup->setObjectName(QStringLiteral("DoubleShotSetup"));
     QObject::connect(setup,&QAction::triggered,control,[control,pair_gamepad]{
-        const int mode=doubleshot::desktop::ChooseDevice(QApplication::activeWindow(),doubleshot::desktop::Enabled(1));
+        const int mode=doubleshot::desktop::ChooseDevice(QApplication::activeWindow(), AutoGamePad());
         if(mode<0)return;
         try{
             const bool gamepad=mode==1;
             if(gamepad){pair_gamepad();return;}
-            control->Stop();doubleshot::desktop::SetMode(1,gamepad);control->Start({},true,!gamepad);
+            if (mode == 2) {
+                control->TurnOff();
+                return;
+            }
+            control->Stop();
+            doubleshot::desktop::SetMode(1,false);
+            SaveDeviceChoice(DeviceChoicePath(),false);
+            control->Start({},false,true);
         }catch(const std::exception& e){QMessageBox::warning(nullptr,QObject::tr("Double Shot"),QString::fromUtf8(e.what()));}
     });
     auto* timer=new QTimer(control);
@@ -554,7 +792,9 @@ void InstallHost(QMenu& file,QMenu& tools,QWidget& owner,Core::System& system,
     }
     QObject::connect(timer,&QTimer::timeout,control,[control]{control->Poll();});
     timer->start(30);
-    QObject::connect(QCoreApplication::instance(),&QCoreApplication::aboutToQuit,control,[]{doubleshot::desktop::UnregisterApplication(1);});
+    QObject::connect(QCoreApplication::instance(),&QCoreApplication::aboutToQuit,control,[control]{
+        if (control->UsingGamePad()) control->Stop(false);
+    });
     if (const auto probe = qgetenv("DOUBLE_SHOT_LOOPBACK_CODE"); !probe.isEmpty()) {
         for (std::size_t i = 0; i < Settings::values.input_profiles.size(); ++i) {
             if (Settings::values.input_profiles[i].name == AllyProfileName) {
@@ -563,8 +803,9 @@ void InstallHost(QMenu& file,QMenu& tools,QWidget& owner,Core::System& system,
             }
         }
         QTimer::singleShot(0, control, [control, probe] { control->Start(probe); });
-    } else if (qEnvironmentVariableIntValue("DOUBLE_SHOT_AUTO_HOST")==1 || doubleshot::desktop::Enabled(1)) {
-        QTimer::singleShot(0,control,[control]{control->Start({},true,false);});
+    } else if (const bool gamepad = AutoGamePad();
+               gamepad || qEnvironmentVariableIntValue("DOUBLE_SHOT_AUTO_HOST")==1) {
+        QTimer::singleShot(0,control,[control,gamepad]{control->Start({},gamepad,false);});
         const auto check=qEnvironmentVariable("DOUBLE_SHOT_STARTUP_UI_CHECK");
         if (!check.isEmpty() && qEnvironmentVariableIntValue("DOUBLE_SHOT_TEST_EXIT_MS")>=2000) {
             owner.setAttribute(Qt::WA_DontShowOnScreen);

@@ -49,19 +49,22 @@ with or endorsed by the Azahar team.
   "Delay game render thread" yourself. If you do set it, your value is used
   instead.
 
-## Use the OpenGL renderer
+## Choose a renderer
 
-AzaharX's fixes were tested with **OpenGL**, and some of them exist only in the
-OpenGL renderer.
+**OpenGL** is the default for new Windows profiles. Most of AzaharX's per-game
+fixes were tested with OpenGL, and some of them exist only in the OpenGL
+renderer. **Vulkan** is available too, and AzaharX 1.4.0 added Vulkan fixes
+(see the [release notes](https://github.com/GamesExObscura/AzaharX/releases)).
 
-To switch: **Emulation → Configure → Graphics → Graphics API → OpenGL**.
+To switch, with the game stopped: **Emulation → Configure → Graphics → Advanced
+→ Graphics API**. Existing profiles keep their saved renderer.
 
 ## Getting started
 
 1. Download `AzaharX-<version>-win64.zip` from
    [Releases](https://github.com/GamesExObscura/AzaharX/releases) and unzip it
    anywhere.
-2. Run `azaharx.exe`. Set **Graphics API** to **OpenGL** (see above).
+2. Run `azaharx.exe`. Pick your **Graphics API** (see above).
 3. Load your games the same way as in Azahar.
 
 AzaharX doesn't include any games or system files. Use dumps of games and a

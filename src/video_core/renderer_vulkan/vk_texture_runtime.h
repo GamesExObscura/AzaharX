@@ -125,6 +125,10 @@ public:
         return renderpass_cache;
     }
 
+    void SetPackedColorCopy(bool enabled) {
+        gpu_packed_color_copy = enabled;
+    }
+
     /// Returns the removal threshold ticks for the garbage collector
     u32 RemoveThreshold();
 
@@ -169,6 +173,7 @@ private:
     StreamBuffer upload_buffer;
     StreamBuffer download_buffer;
     u32 num_swapchain_images;
+    bool gpu_packed_color_copy{};
 };
 
 class Surface : public VideoCore::SurfaceBase {

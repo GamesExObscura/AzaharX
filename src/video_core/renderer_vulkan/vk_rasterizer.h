@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include <utility>
+#include <vector>
+
 #include "video_core/rasterizer_accelerated.h"
 #include "video_core/renderer_vulkan/vk_descriptor_update_queue.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -101,6 +104,9 @@ private:
     /// Setup vertex array for AccelerateDrawBatch
     void SetupVertexArray();
 
+    /// Prepare a dense list of vertex references for sparse 16-bit draws.
+    void PrepareSparseUpload(bool is_indexed);
+
     /// Setup the fixed attribute emulation in vulkan
     void SetupFixedAttribs();
 
@@ -126,7 +132,23 @@ private:
     std::array<u32, 16> binding_offsets{};
     std::array<bool, 16> enable_attributes{};
     std::array<vk::Buffer, 16> vertex_buffers;
+    // Only retain state for consecutive compatible draws in this renderer.
+    struct DrawReuse {
+        std::pair<const void*, std::size_t> position{};
+        u64 breaks{};
+        u64 generation{};
+        s32 loader = -1;
+        bool tracking{};
+        bool feedback{};
+    } reuse;
+
+    bool TryReuseDraw(s32 loader_index);
+
     VertexArrayInfo vertex_info;
+    // Scratch space is allocated only for the first eligible sparse draw.
+    std::vector<u16> sparse_lookup;
+    std::vector<u16> sparse_sources;
+    std::vector<u16> sparse_indices;
     PipelineInfo pipeline_info{};
 
     StreamBuffer stream_buffer;     ///< Vertex+Index buffer

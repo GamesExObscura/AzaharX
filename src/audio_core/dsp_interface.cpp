@@ -14,9 +14,6 @@
 #include "core/core.h"
 #include "core/dumping/backend.h"
 
-#ifdef AX_PRIVATE_PROBE
-extern void LabAudio(const std::array<s16,2>*, std::size_t);
-#endif
 namespace AudioCore {
 
 DspInterface::DspInterface(Core::System& system_) : system(system_) {}
@@ -43,9 +40,6 @@ void DspInterface::EnableStretching(bool enable) {
 }
 
 void DspInterface::OutputFrame(StereoFrame16 frame) {
-#ifdef AX_PRIVATE_PROBE
-    LabAudio(frame.data(),frame.size());
-#endif
 #ifdef DOUBLE_SHOT_PRIVATE
     DoubleShot::PutAudio(frame);
 #endif
@@ -66,9 +60,6 @@ void DspInterface::OutputFrame(StereoFrame16 frame) {
 }
 
 void DspInterface::OutputSample(std::array<s16, 2> sample) {
-#ifdef AX_PRIVATE_PROBE
-    LabAudio(&sample,1);
-#endif
 #ifdef DOUBLE_SHOT_PRIVATE
     DoubleShot::PutAudio(std::span(&sample,1));
 #endif

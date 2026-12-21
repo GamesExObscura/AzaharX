@@ -23,6 +23,7 @@ public:
     explicit DspLle(Core::System& system, Memory::MemorySystem& memory, Core::Timing& timing,
                     bool multithread);
     ~DspLle() override;
+    void EnableDirectDispatch();
 
     u16 RecvData(u32 register_number) override;
     bool RecvDataIsReady(u32 register_number) const override;

@@ -302,7 +302,7 @@ target_link_libraries(citra_qt PRIVATE audio_core citra_common citra_core input_
 target_link_libraries(citra_qt PRIVATE WiiU3DSLink)
 if(ENABLE_DOUBLE_SHOT AND WIN32)
     set_source_files_properties(double_shot_host.cpp "${DOUBLE_SHOT_SOURCE}/AllyLan.cpp" PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
-    target_sources(citra_qt PRIVATE double_shot_host.cpp private_system_check.cpp "${DOUBLE_SHOT_SOURCE}/AllyLan.cpp")
+    target_sources(citra_qt PRIVATE double_shot_host.cpp "${DOUBLE_SHOT_SOURCE}/AllyLan.cpp")
     target_include_directories(citra_qt PRIVATE "${DOUBLE_SHOT_SOURCE}")
     target_compile_definitions(citra_qt PRIVATE CEMUX_ALLY_AMIIBO CEMUX_ALLY_CAMERA CEMUX_ALLY_CLEAN_MIC CEMUX_ALLY_DOUBLE_SHOT_TUNED)
     target_link_libraries(citra_qt PRIVATE bcrypt crypt32 ws2_32 cabinet iphlpapi)

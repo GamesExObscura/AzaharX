@@ -80,7 +80,6 @@
 #include "audio_core/double_shot_input.h"
 #include "common/double_shot_layout.h"
 #include "citra_qt/double_shot_host.h"
-#include "citra_qt/private_system_check.h"
 #include "citra_qt/home_catalog_manager.h"
 #endif
 #include "citra_qt/private_fullscreen_menu.h"
@@ -4811,23 +4810,6 @@ int LaunchQtFrontend(int argc, char* argv[]) {
 #endif
 
     QApplication app(argc, argv);
-#ifdef DOUBLE_SHOT_PRIVATE
-    if (qEnvironmentVariableIsSet("DOUBLE_SHOT_SYSTEM_FILES_CHECK"))
-        return VerifyPrivateSystemFiles(qEnvironmentVariable("DOUBLE_SHOT_SYSTEM_USER"),
-                                        qEnvironmentVariable("DOUBLE_SHOT_SYSTEM_FILES_CHECK"));
-    if (qEnvironmentVariableIsSet("DOUBLE_SHOT_DISPLAY_CHECK"))
-        return DoubleShot::VerifyDisplayHandoff() ? 0 : 1;
-    if (qEnvironmentVariableIsSet("DOUBLE_SHOT_CAMERA_CHECK"))
-        return DoubleShot::VerifyCameraRouting() ? 0 : 1;
-    if (qEnvironmentVariableIsSet("DOUBLE_SHOT_CATALOG_CHECK"))
-        return DoubleShot::Catalogs::Verify() ? 0 : 1;
-    if (qEnvironmentVariableIsSet("DOUBLE_SHOT_INPUT_CHECK"))
-        return DoubleShot::VerifyInputMapping() ? 0 : 1;
-    if (qEnvironmentVariableIsSet("DOUBLE_SHOT_MIC_CHECK"))
-        return AudioCore::VerifyDoubleShotMicrophone() ? 0 : 1;
-    if (qEnvironmentVariableIsSet("DOUBLE_SHOT_SKYLANDERS_CHECK"))
-        return DoubleShot::VerifySkylanderSlots()?0:1;
-#endif
 
     // Required when using .qrc resources from within a static library.
     // See https://doc.qt.io/qt-5/resources.html#using-resources-in-a-library

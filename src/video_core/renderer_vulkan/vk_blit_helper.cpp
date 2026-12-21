@@ -14,6 +14,7 @@
 #include "video_core/renderer_vulkan/vk_texture_runtime.h"
 
 #include "video_core/host_shaders/format_reinterpreter/vulkan_d24s8_to_rgba8_comp.h"
+#include "video_core/host_shaders/format_reinterpreter/vulkan_rgb565_rgb5a1_frag.h"
 #include "video_core/host_shaders/full_screen_triangle_vert.h"
 #include "video_core/host_shaders/vulkan_blit_depth_stencil_frag.h"
 #include "video_core/host_shaders/vulkan_depth_to_buffer_comp.h"
@@ -311,6 +312,9 @@ BlitHelper::~BlitHelper() {
     device.destroyShaderModule(full_screen_vert);
     device.destroyShaderModule(d24s8_to_rgba8_comp);
     device.destroyShaderModule(depth_to_buffer_comp);
+    if (packed_color_frag) {
+        device.destroyShaderModule(packed_color_frag);
+    }
     if (blit_depth_stencil_frag) {
         device.destroyShaderModule(blit_depth_stencil_frag);
     }
@@ -396,6 +400,79 @@ bool BlitHelper::BlitDepthStencil(Surface& source, Surface& dest,
         cmdbuf.draw(3, 1, 0, 0);
     });
     scheduler.MakeDirty(StateFlags::Pipeline);
+    return true;
+}
+
+// Power Drift uses the same guest memory in two 16-bit formats. The Vulkan
+// fallback for RGB5A1 is RGBA8, so a raw image copy would change the bit layout.
+bool BlitHelper::CopyPackedColor(Surface& source, Surface& dest,
+                                 const VideoCore::TextureCopy& copy) {
+    if (!packed_color_frag) {
+        packed_color_frag = Compile(HostShaders::VULKAN_RGB565_RGB5A1_FRAG,
+                                    vk::ShaderStageFlagBits::eFragment, device);
+    }
+
+    renderpass_cache.EndRendering();
+    const auto layout = single_texture_pipeline_layout;
+    const auto pipeline = MakeFilterPipeline(packed_color_frag, layout, dest.pixel_format);
+    const auto set = single_texture_provider.Commit();
+    update_queue.AddImageSampler(set, 0, 0, source.ImageView(ViewType::Mip0), nearest_sampler);
+    const FilterPushConstants constants{
+        .tex_scale = {1.0f, 1.0f},
+        .tex_offset = {static_cast<float>(copy.src_offset.x) - static_cast<float>(copy.dst_offset.x),
+                       static_cast<float>(copy.src_offset.y) - static_cast<float>(copy.dst_offset.y)},
+        .res_scale = dest.pixel_format == PixelFormat::RGB5A1 ? 1.0f : 0.0f,
+    };
+    const vk::Rect2D area{
+        .offset = {static_cast<s32>(copy.dst_offset.x), static_cast<s32>(copy.dst_offset.y)},
+        .extent = {copy.extent.width, copy.extent.height},
+    };
+
+    // The same two surfaces can exchange roles on the very next copy.
+    scheduler.Record([](vk::CommandBuffer cmd) {
+        const vk::MemoryBarrier before{
+            .srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+            .dstAccessMask = vk::AccessFlagBits::eShaderRead |
+                             vk::AccessFlagBits::eColorAttachmentWrite,
+        };
+        cmd.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                            vk::PipelineStageFlagBits::eFragmentShader |
+                                vk::PipelineStageFlagBits::eColorAttachmentOutput,
+                            {}, before, {}, {});
+    });
+    const RenderPass pass{
+        .framebuffer = dest.Framebuffer(),
+        .render_pass = renderpass_cache.GetRenderpass(dest.pixel_format, PixelFormat::Invalid, false),
+        .render_area = area,
+    };
+    renderpass_cache.BeginRendering(pass);
+    scheduler.Record([pipeline, set, constants, layout, area](vk::CommandBuffer cmd) {
+        cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+        cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, 0, set, {});
+        cmd.pushConstants(layout, FILTER_PUSH_CONSTANT_RANGE.stageFlags, 0, sizeof(constants),
+                          &constants);
+        const vk::Viewport viewport{
+            .x = static_cast<float>(area.offset.x),
+            .y = static_cast<float>(area.offset.y),
+            .width = static_cast<float>(area.extent.width),
+            .height = static_cast<float>(area.extent.height),
+            .minDepth = 0.0f,
+            .maxDepth = 1.0f,
+        };
+        cmd.setViewport(0, viewport);
+        cmd.setScissor(0, area);
+        cmd.draw(3, 1, 0, 0);
+    });
+    scheduler.MakeDirty(StateFlags::Pipeline);
+    renderpass_cache.EndRendering();
+    scheduler.Record([](vk::CommandBuffer cmd) {
+        const vk::MemoryBarrier after{
+            .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+            .dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
+        };
+        cmd.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
+                            vk::PipelineStageFlagBits::eAllCommands, {}, after, {}, {});
+    });
     return true;
 }
 

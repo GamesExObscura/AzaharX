@@ -322,11 +322,7 @@ public:
             Common::Hacks::hack_manager.GetHackAllowMode(
                 Common::Hacks::HackType::GL_LOOPED_LIGHTING, title_id,
                 Common::Hacks::HackAllowMode::DISALLOW) == Common::Hacks::HackAllowMode::FORCE;
-        // Diagnostic A/B overrides must not load or overwrite binaries made in the
-        // other mode. IsUsable stays false when LoadTransferable is not called.
-        skip_disk_cache = lm2_gate && (std::getenv("AZ_LM2_DYNAMIC_LIGHTING_OFF") != nullptr ||
-                                       std::getenv("AZ_LIGHTLOOP_OFF") != nullptr);
-        dynamic_lighting = lm2_gate && !skip_disk_cache;
+        dynamic_lighting = lm2_gate;
         fragment_shaders.DeduplicateSources(dynamic_lighting);
         if (dynamic_lighting) {
             LOG_INFO(Render_OpenGL, "[GL-LM2-DYNAMIC] uniform lighting enabled for {:016X}",
@@ -384,7 +380,6 @@ public:
 
     // Keep the original packed Light config out of shader keys; upload it at draw time.
     using LightingUniforms = std::array<GLuint, 9 * 4>;
-    bool skip_disk_cache{};
     bool specialize_vs_bools{};
     bool dynamic_lighting{};
     bool current_dynamic_lighting{};
@@ -589,7 +584,7 @@ u64 ShaderProgramManager::GetProgramID() const {
 void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
                                          const VideoCore::DiskResourceLoadCallback& callback,
                                          bool accurate_mul) {
-    if (impl->skip_disk_cache || stop_loading) {
+    if (stop_loading) {
         return;
     }
     auto& disk_cache = impl->disk_cache;

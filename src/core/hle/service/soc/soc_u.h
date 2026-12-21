@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include <condition_variable>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <utility>
 #include <boost/serialization/set.hpp>
@@ -29,18 +32,27 @@ struct SocketHolder {
     using SOCKET = int;
 #endif // _WIN32
 
-    SOCKET socket_fd;     ///< The socket descriptor
-    bool blocking = true; ///< Whether the socket is blocking or not.
+    SOCKET socket_fd; ///< The socket descriptor
     bool isGlobal = false;
-    bool shutdown_rd = false;
 
     u32 ownerProcess = 0;
+
+    // Per-open lifetime, independent of both the guest handle and the host descriptor.
+    // A pending receive retains this state after the service removes the map entry.
+    struct ReceiveState {
+        std::mutex mutex;
+        std::condition_variable wake;
+        bool blocking = true;
+        bool closed = false;
+        bool shutdown_rd = false;
+    };
+    std::shared_ptr<ReceiveState> receive = std::make_shared<ReceiveState>();
 
 private:
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
         ar & socket_fd;
-        ar & blocking;
+        ar & receive->blocking;
         ar & isGlobal;
         ar & ownerProcess;
     }
@@ -97,8 +109,6 @@ private:
 
     s32 SendToImpl(SocketHolder& holder, u32 len, u32 flags, u32 addr_len,
                    const std::vector<u8>& input_buff, const u8* dest_addr_buff);
-
-    static void RecvBusyWaitForEvent(SocketHolder& holder);
 
     // From
     // https://github.com/devkitPro/libctru/blob/1de86ea38aec419744149daf692556e187d4678a/libctru/include/3ds/services/soc.h#L15

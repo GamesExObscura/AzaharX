@@ -11,10 +11,12 @@
 #include "common/hacks/hack_list.h"
 #include "common/logging/log.h"
 #include "common/scope_exit.h"
+#include "common/settings.h"
 #include "core/core.h"
 #include "core/hle/ipc_helpers.h"
 #include "core/hle/kernel/event.h"
 #include "core/hle/kernel/process.h"
+#include "core/hle/kernel/thread.h"
 #include "core/hle/service/cam/y2r_u.h"
 #include "core/hw/y2r.h"
 
@@ -544,7 +546,21 @@ void Y2R_U::StartConversion(Kernel::HLERequestContext& ctx) {
     // in the intro cutscene of the FIFA series of games.
     // TODO: Measure the cycle count more accurately based on hardware.
     static constexpr s64 MinY2RDelay = 50000;
-    system.CoreTiming().ScheduleEvent(MinY2RDelay, completion_signal_event);
+    s64 completion_delay = MinY2RDelay;
+    // FIFA Soccer 13 drains the previous one-shot event before waiting for
+    // the next frame. At 50k ticks that drain can take the new signal and
+    // strand the decoder on Y2R:Completed. Keep a single notification, but
+    // allow the setup to finish on the intro movie's 512 x 240 transfers.
+    if (conversion.input_line_width == 512 && conversion.input_lines == 240 &&
+        transfer_end_interrupt_enabled &&
+        Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::Vulkan) {
+        const auto client = ctx.ClientThread();
+        const auto process = client ? client->owner_process.lock() : nullptr;
+        if (process && process->codeset && process->codeset->program_id == 0x00040000000A2900ULL) {
+            completion_delay = 260000;
+        }
+    }
+    system.CoreTiming().ScheduleEvent(completion_delay, completion_signal_event);
     is_busy_conversion = true;
 
     IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);

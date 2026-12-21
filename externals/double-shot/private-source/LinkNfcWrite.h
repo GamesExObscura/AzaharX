@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-#include "../shared/PhysicalNfcPolicy.h"
+#include "PhysicalNfcPolicy.h"
 #include <chrono>
 #include <mutex>
 #include <span>

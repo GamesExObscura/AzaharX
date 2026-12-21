@@ -143,6 +143,7 @@ struct DspLle::Impl final {
     std::atomic<bool> loaded = false;
 
     const bool multithread;
+    bool direct_dispatch = false;
     std::thread teakra_thread;
     Common::Barrier teakra_slice_barrier{2};
     std::atomic<bool> stop_signal = false;
@@ -175,6 +176,8 @@ struct DspLle::Impl final {
     void RunTeakraSlice() {
         if (multithread) {
             teakra_slice_barrier.Sync();
+        } else if (direct_dispatch) {
+            teakra.RunDirect(TeakraSlice);
         } else {
             teakra.Run(TeakraSlice);
         }
@@ -452,6 +455,10 @@ void DspLle::SetInterruptHandler(
 
     impl->teakra.SetRecvDataHandler(2, [ProcessPipeEvent]() { ProcessPipeEvent(true); });
     impl->teakra.SetSemaphoreHandler([ProcessPipeEvent]() { ProcessPipeEvent(false); });
+}
+
+void DspLle::EnableDirectDispatch() {
+    impl->direct_dispatch = true;
 }
 
 void DspLle::LoadComponent(std::span<const u8> buffer) {

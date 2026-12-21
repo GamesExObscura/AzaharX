@@ -32,6 +32,9 @@ try {
     $writer.Write([int16]2);$writer.Write([int16]16);$writer.Write([Text.Encoding]::ASCII.GetBytes('data'))
     $writer.Write([int]44100);$writer.Write((New-Object byte[] 44100))
 } finally {$writer.Dispose()}
+if (!(Test-Path -LiteralPath "$root/tools/native/bannertool.exe")) {
+    & "$root/build-banner-tool.ps1"
+}
 & "$root/tools/native/bannertool.exe" makebanner -i "$out/banner.png" -a "$out/silence.wav" -o "$out/banner.bin"
 if($LASTEXITCODE){throw 'Native catalog banner build failed'}
 $arm='C:/devkitPro/devkitARM/bin/arm-none-eabi-gcc.exe'

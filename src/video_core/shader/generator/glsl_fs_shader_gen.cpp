@@ -685,11 +685,9 @@ void FragmentModule::WriteLighting() {
     // of one unrolled copy per light - the unrolled copies are ~70% of the NVIDIA link time of
     // Luigi's Mansion's shaders. Each light's generation-time choices become const arrays; where
     // a feature is off the loop multiplies by exactly 1.0, as the unrolled code does.
-    // TEST-ONLY (remove before promoting): AZ_LIGHTLOOP_OFF disables it for A/B measurements.
-    static const bool light_loop_off = std::getenv("AZ_LIGHTLOOP_OFF") != nullptr;
     const u32 num_lights = lighting.src_num;
     const bool loop_lights =
-        dynamic_lighting || (!light_loop_off && !profile.is_vulkan && num_lights > 1 &&
+        dynamic_lighting || (!profile.is_vulkan && num_lights > 1 &&
                              Common::Hacks::g_gl_looped_lighting.load(std::memory_order_relaxed));
     if (loop_lights) {
         const auto per_light = [&](std::string_view type, std::string_view name,

@@ -153,12 +153,34 @@ if (BUNDLE_TARGET_EXECUTE)
 
         # Resolve dependent library files if they were not passed in.
         message(STATUS "Determining runtime dependencies of ${executable_path} using library paths ${bundle_library_paths}")
+        # The tests and the GUI share a Windows output directory. The loader
+        # can resolve the same Qt DLL from there and from the Qt SDK.
+        set(conflict_args)
+        if (WIN32)
+            set(conflict_args CONFLICTING_DEPENDENCIES_PREFIX bundle_conflicts)
+        endif()
         file(GET_RUNTIME_DEPENDENCIES
+                ${conflict_args}
                 EXECUTABLES ${original_executable_path}
                 RESOLVED_DEPENDENCIES_VAR resolved_deps
                 UNRESOLVED_DEPENDENCIES_VAR unresolved_deps
                 DIRECTORIES ${bundle_library_paths}
                 POST_EXCLUDE_REGEXES ".*system32.*")
+
+        if (WIN32)
+            foreach(name IN LISTS bundle_conflicts_FILENAMES)
+                set(paths "${bundle_conflicts_${name}}")
+                list(GET paths 0 first_path)
+                file(SHA256 "${first_path}" first_hash)
+                foreach(path IN LISTS paths)
+                    file(SHA256 "${path}" other_hash)
+                    if (NOT first_hash STREQUAL other_hash)
+                        message(FATAL_ERROR "Conflicting versions of ${name} in ${paths}")
+                    endif()
+                endforeach()
+                list(APPEND resolved_deps "${first_path}")
+            endforeach()
+        endif()
 
         if (WIN32)
             # Same directory since we don't have rpath.

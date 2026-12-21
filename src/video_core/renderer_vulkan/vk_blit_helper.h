@@ -40,6 +40,7 @@ public:
                        const VideoCore::BufferTextureCopy& copy);
 
 private:
+    bool CopyPackedColor(Surface& source, Surface& dest, const VideoCore::TextureCopy& copy);
     vk::Pipeline MakeComputePipeline(vk::ShaderModule shader, vk::PipelineLayout layout);
     vk::Pipeline MakeDepthStencilBlitPipeline();
     vk::Pipeline MakeFilterPipeline(
@@ -84,6 +85,7 @@ private:
     vk::ShaderModule full_screen_vert;
     vk::ShaderModule d24s8_to_rgba8_comp;
     vk::ShaderModule depth_to_buffer_comp;
+    vk::ShaderModule packed_color_frag{};
     vk::ShaderModule blit_depth_stencil_frag;
     vk::ShaderModule bicubic_frag;
     vk::ShaderModule scale_force_frag;

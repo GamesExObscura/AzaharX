@@ -514,6 +514,25 @@ void System::Reschedule() {
     }
 }
 
+// Super Black Bass 3D takes three VBlanks per frame instead of two on
+// name-entry dialogs. Increase its default CPU budget without changing
+// the frame limit or writing to the user's clock setting.
+static u32 EffectiveClockPercentage(Loader::AppLoader* loader) {
+    const auto& clock = Settings::values.cpu_clock_percentage;
+    const auto configured = clock.GetValue();
+    if (!loader || !clock.UsingGlobal() || configured != clock.GetDefault() ||
+        Settings::values.graphics_api.GetValue() != Settings::GraphicsAPI::Vulkan) {
+        return configured;
+    }
+
+    u64 title{};
+    if (loader->ReadProgramId(title) == Loader::ResultStatus::Success &&
+        title == 0x000400000009E800ULL) {
+        return 150;
+    }
+    return configured;
+}
+
 System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
                                   Frontend::EmuWindow* secondary_window,
                                   Kernel::MemoryMode memory_mode, u32 num_cores) {
@@ -521,7 +540,7 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
 
     memory = std::make_unique<Memory::MemorySystem>(*this);
 
-    timing = std::make_unique<Timing>(num_cores, Settings::values.cpu_clock_percentage.GetValue(),
+    timing = std::make_unique<Timing>(num_cores, EffectiveClockPercentage(app_loader.get()),
                                       movie.GetOverrideBaseTicks());
 
     kernel = std::make_unique<Kernel::KernelSystem>(
@@ -555,6 +574,7 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
     kernel->SetRunningCPU(cpu_cores[0].get());
 
     auto audio_emulation = Settings::values.audio_emulation.GetValue();
+    bool direct_lle = false;
 
     // Title-gated DSP LLE — see HackType::FORCE_DSP_LLE. The TT/LEGO
     // engine's audio is only correct under the real DSP firmware. Read
@@ -569,6 +589,10 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
                 Common::Hacks::HackType::FORCE_DSP_LLE, dsp_title_id);
             if (dsp_hack && dsp_hack->mode == Common::Hacks::HackAllowMode::FORCE) {
                 audio_emulation = Settings::AudioEmulation::LLE;
+                // LEGO The Lord of the Rings spends most of the opening fight
+                // in the DSP. Keep its firmware and normal slice timing.
+                direct_lle = dsp_title_id == 0x000400000007A900ULL &&
+                             Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::Vulkan;
                 LOG_INFO(Core, "[DSP-LLE] forcing LLE audio for program 0x{:016X}", dsp_title_id);
             }
         }
@@ -578,7 +602,12 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
         dsp_core = std::make_unique<AudioCore::DspHle>(*this);
     } else {
         const bool multithread = audio_emulation == Settings::AudioEmulation::LLEMultithreaded;
-        dsp_core = std::make_unique<AudioCore::DspLle>(*this, multithread);
+        auto lle = std::make_unique<AudioCore::DspLle>(*this, multithread);
+        if (direct_lle) {
+            lle->EnableDirectDispatch();
+            LOG_INFO(Core, "[DSP-LLE] Direct instruction dispatch enabled");
+        }
+        dsp_core = std::move(lle);
     }
 
     dsp_core->SetSink(Settings::values.output_type.GetValue(),
@@ -831,7 +860,7 @@ void System::ApplySettings() {
     }
 
     if (IsPoweredOn()) {
-        CoreTiming().UpdateClockSpeed(Settings::values.cpu_clock_percentage.GetValue());
+        CoreTiming().UpdateClockSpeed(EffectiveClockPercentage(app_loader.get()));
         dsp_core->SetSink(Settings::values.output_type.GetValue(),
                           Settings::values.output_device.GetValue());
         dsp_core->EnableStretching(Settings::values.enable_audio_stretching.GetValue());

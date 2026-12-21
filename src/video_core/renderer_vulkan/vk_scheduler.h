@@ -57,6 +57,13 @@ public:
         (void)chunk->Record(command);
     }
 
+    // An opaque position in the current recording. A recycled chunk keeps
+    // its cumulative count. Empty chunks cannot match a previously recorded draw.
+    using RecordPosition = std::pair<const void*, std::size_t>;
+    RecordPosition Position() const noexcept {
+        return {chunk.get(), chunk->Position()};
+    }
+
     /// Marks the provided state as non dirty
     void MarkStateNonDirty(StateFlags flag) noexcept {
         state |= flag;
@@ -167,6 +174,10 @@ private:
 
         bool Empty() const {
             return recorded_counts == 0;
+        }
+
+        std::size_t Position() const noexcept {
+            return last ? recorded_counts : 0;
         }
 
         bool HasSubmit() const {

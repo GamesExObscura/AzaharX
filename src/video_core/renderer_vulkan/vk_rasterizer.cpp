@@ -3,6 +3,7 @@
 // Refer to the license.txt file included.
 
 #include "common/alignment.h"
+#include "common/hacks/hack_list.h"
 #include "common/literals.h"
 #include "common/logging/log.h"
 #include "common/math_util.h"
@@ -31,6 +32,15 @@ using VideoCore::SurfaceType;
 
 using namespace Common::Literals;
 using namespace Pica::Shader::Generator;
+
+// Sega 3D Classics Collection (USA) recreates the renderer when launching
+// Power Drift. Evaluate the same predicate on initial load and on GSP switches.
+static bool UsePackedColorCopy(const Instance& instance, u64 title_id) {
+    using VideoCore::PixelFormat;
+    return title_id == 0x0004000000185E00ULL && instance.GetVendorID() == 0x10DE &&
+           instance.GetTraits(PixelFormat::RGB565).native == vk::Format::eR5G6B5UnormPack16 &&
+           instance.GetTraits(PixelFormat::RGB5A1).native == vk::Format::eR8G8B8A8Unorm;
+}
 
 constexpr u64 STREAM_BUFFER_SIZE = 64_MiB;
 constexpr u64 UNIFORM_BUFFER_SIZE = 8_MiB;
@@ -139,7 +149,63 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
 
 RasterizerVulkan::~RasterizerVulkan() = default;
 
+// Keep the same pipeline, textures, fixed attributes and framebuffer. Re-upload
+// the vertices and emit a separate draw so strips and fans retain their boundaries.
+bool RasterizerVulkan::TryReuseDraw(s32 loader_index) {
+    if (reuse.loader != loader_index || reuse.breaks != pica.draw_merge_breaks ||
+        reuse.generation != res_cache.MutationGeneration() ||
+        reuse.position != scheduler.Position() || pica.vs_setup.uniforms_dirty ||
+        pica.vs_setup.IsProgramCodeHashDirty() ||
+        pica.vs_setup.IsSwizzleDataHashDirty()) {
+        return false;
+    }
+
+    const auto& attrs = regs.pipeline.vertex_attributes;
+    const auto& loader = attrs.attribute_loaders[loader_index];
+    const u32 count = regs.pipeline.num_vertices;
+    const PAddr addr = attrs.GetPhysicalBaseAddress() + loader.data_offset +
+                       regs.pipeline.vertex_offset * loader.byte_count;
+    const u32 size = count * loader.byte_count;
+    if (res_cache.IsRegionGpuDirty(addr, size)) {
+        return false;
+    }
+    const auto src = memory.GetPhysicalRef(addr);
+    if (src.GetSize() < size) {
+        return false;
+    }
+    const u32 upload = Common::AlignUp(size, 4);
+    auto [dst, offset, wrapped] = stream_buffer.Map(upload, 16);
+    // Mapping may submit commands or recycle the buffer holding the fixed attributes.
+    if (wrapped || reuse.position != scheduler.Position()) {
+        return false;
+    }
+    std::memcpy(dst, src.GetPtr(), size);
+    stream_buffer.Commit(upload);
+    scheduler.Record([this, count, offset](vk::CommandBuffer cmd) {
+        cmd.bindVertexBuffers(0, stream_buffer.Handle(), offset);
+        cmd.draw(count, 1, 0, 0);
+    });
+    reuse.position = scheduler.Position();
+    return true;
+}
+
+static s32 SingleLoader(const Pica::PipelineRegs& pipeline) {
+    s32 index = -1;
+    const auto& loaders = pipeline.vertex_attributes.attribute_loaders;
+    for (u32 i = 0; i < std::size(loaders); ++i) {
+        if (loaders[i].component_count == 0 || loaders[i].byte_count == 0) {
+            continue;
+        }
+        if (index != -1) {
+            return -1;
+        }
+        index = static_cast<s32>(i);
+    }
+    return index;
+}
+
 void RasterizerVulkan::TickFrame() {
+    reuse = {};
     scheduler.WaitWorker();
     res_cache.TickFrame();
 }
@@ -158,6 +224,7 @@ void RasterizerVulkan::LoadDefaultDiskResources(
     }
 
     pipeline_cache.SetProgramID(program_id);
+    runtime.SetPackedColorCopy(UsePackedColorCopy(instance, program_id));
     pipeline_cache.SetAccurateMul(accurate_mul);
     pipeline_cache.LoadCache(stop_loading, callback);
 
@@ -169,8 +236,16 @@ void RasterizerVulkan::LoadDefaultDiskResources(
 void RasterizerVulkan::SyncDrawState() {
     SyncDrawUniforms();
 
-    // SyncCullMode();
-    pipeline_info.state.rasterization.cull_mode.Assign(regs.rasterizer.cull_mode);
+    // Resolve the reserved PICA mode before hashing, caching or binding the pipeline.
+    // Match OpenGL: Reel Fishing retains its last state, other titles use CCW.
+    using CullMode = Pica::RasterizerRegs::CullMode;
+    const auto mode = regs.rasterizer.cull_mode.Value();
+    auto& cull = pipeline_info.state.rasterization.cull_mode;
+    if (mode <= CullMode::KeepCounterClockWise) {
+        cull.Assign(mode);
+    } else if (!Common::Hacks::g_cull_mode_invalid_keeps_state.load(std::memory_order_relaxed)) {
+        cull.Assign(CullMode::KeepCounterClockWise);
+    }
     // If the framebuffer is flipped, request to also flip vulkan viewport
     const bool is_flipped = regs.framebuffer.framebuffer.IsFlipped();
     pipeline_info.state.rasterization.flip_viewport.Assign(is_flipped);
@@ -232,9 +307,67 @@ void RasterizerVulkan::SyncDrawState() {
     pipeline_info.state.depth_stencil.depth_write_enable.Assign(write_enable);
 }
 
+void RasterizerVulkan::PrepareSparseUpload(bool is_indexed) {
+    sparse_sources.clear();
+    sparse_indices.clear();
+
+    // Driver: Renegade (USA) references distant parts of one vertex buffer.
+    // A small draw can span megabytes of unused vertices. Preserve index order
+    // and sharing, including degenerate triangles. Primitive restart is disabled.
+    const auto& pipeline = regs.pipeline;
+    const u32 count = pipeline.num_vertices;
+    const auto [first, last, size] = vertex_info;
+    if (!is_indexed || pipeline.index_array.format == 0 || count == 0 ||
+        first > last || last > 0xFFFF || size < 32 * 1024 || count > (last - first + 1) / 2 ||
+        pipeline_cache.GetProgramID() != 0x0004000000036000ULL ||
+        instance.GetVendorID() != 0x10DE) {
+        return;
+    }
+
+    // AnalyzeVertexArray already flushed the index range. Read unaligned
+    // indices safely and store offsets relative to the original first vertex.
+    const PAddr address = pipeline.vertex_attributes.GetPhysicalBaseAddress() +
+                          pipeline.index_array.offset;
+    const u8* data = memory.GetPhysicalPointer(address);
+    if (sparse_lookup.empty()) {
+        sparse_lookup.resize(65536);
+    }
+    sparse_indices.resize(count);
+    for (u32 i = 0; i < count; ++i) {
+        u16 index;
+        std::memcpy(&index, data + i * sizeof(index), sizeof(index));
+        if (index < first || index > last) {
+            sparse_sources.clear();
+            sparse_indices.clear();
+            return;
+        }
+        const u16 source = static_cast<u16>(index - first);
+        u16& slot = sparse_lookup[source];
+        // Validate the reverse mapping so no table clear or cross-draw cache
+        // invalidation is needed. Vertex contents are copied anew each draw.
+        if (slot >= sparse_sources.size() || sparse_sources[slot] != source) {
+            slot = static_cast<u16>(sparse_sources.size());
+            sparse_sources.push_back(source);
+        }
+        sparse_indices[i] = slot;
+    }
+}
+
 void RasterizerVulkan::SetupVertexArray() {
     const auto [vs_input_index_min, vs_input_index_max, vs_input_size] = vertex_info;
-    auto [array_ptr, array_offset, invalidate] = stream_buffer.Map(vs_input_size, 16);
+    const u32 stride_alignment = instance.GetMinVertexStrideAlignment();
+    u32 upload_size = vs_input_size;
+    if (!sparse_sources.empty()) {
+        upload_size = 0;
+        for (const auto& loader : regs.pipeline.vertex_attributes.attribute_loaders) {
+            if (loader.component_count != 0) {
+                const u32 stride =
+                    Common::AlignUp(static_cast<u32>(loader.byte_count), stride_alignment);
+                upload_size += Common::AlignUp(stride * static_cast<u32>(sparse_sources.size()), 4);
+            }
+        }
+    }
+    auto [array_ptr, array_offset, invalidate] = stream_buffer.Map(upload_size, 16);
 
     /**
      * The Nintendo 3DS has 12 attribute loaders which are used to tell the GPU
@@ -246,8 +379,6 @@ void RasterizerVulkan::SetupVertexArray() {
      **/
     const auto& vertex_attributes = regs.pipeline.vertex_attributes;
     const PAddr base_address = vertex_attributes.GetPhysicalBaseAddress(); // GPUREG_ATTR_BUF_BASE
-    const u32 stride_alignment = instance.GetMinVertexStrideAlignment();
-
     VertexLayout& layout = pipeline_info.state.vertex_layout;
     layout.binding_count = 0;
     layout.attribute_count = 16;
@@ -311,7 +442,12 @@ void RasterizerVulkan::SetupVertexArray() {
         // Align stride up if required by Vulkan implementation.
         const u32 aligned_stride =
             Common::AlignUp(static_cast<u32>(loader.byte_count), stride_alignment);
-        if (aligned_stride == loader.byte_count) {
+        if (!sparse_sources.empty()) {
+            for (const u16 source : sparse_sources) {
+                std::memcpy(dst_ptr, src_ptr + source * loader.byte_count, loader.byte_count);
+                dst_ptr += aligned_stride;
+            }
+        } else if (aligned_stride == loader.byte_count) {
             std::memcpy(dst_ptr, src_ptr, data_size);
         } else {
             for (std::size_t vertex = 0; vertex < vertex_num; vertex++) {
@@ -329,7 +465,9 @@ void RasterizerVulkan::SetupVertexArray() {
 
         // Keep track of the binding offsets so we can bind the vertex buffer later
         binding_offsets[layout.binding_count++] = static_cast<u32>(array_offset + buffer_offset);
-        buffer_offset += Common::AlignUp(aligned_stride * vertex_num, 4);
+        const u32 uploaded =
+            sparse_sources.empty() ? vertex_num : static_cast<u32>(sparse_sources.size());
+        buffer_offset += Common::AlignUp(aligned_stride * uploaded, 4);
     }
 
     stream_buffer.Commit(buffer_offset);
@@ -430,6 +568,38 @@ bool RasterizerVulkan::SetupGeometryShader() {
 }
 
 bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed) {
+    // On NVIDIA these US titles stall at scene changes with accelerated
+    // vertex processing. Use PICA's CPU vertex path and keep Vulkan rasterization.
+    constexpr u32 nvidia_vendor_id = 0x10DE;
+    const u64 title = pipeline_cache.GetProgramID();
+    if (instance.GetVendorID() == nvidia_vendor_id) {
+        switch (title) {
+        case 0x000400000004CF00ULL: // Alien Chaos 3D
+        case 0x0004000000183600ULL: // Kirby: Planet Robobot
+        case 0x000400000009E800ULL: // Super Black Bass 3D
+        case 0x00040000000F2D00ULL: // Ben 10: Omniverse 2
+            return false;
+        }
+    }
+
+    // WWE All Stars submits hundreds of thousands of tiny draws each second.
+    const bool eligible = title == 0x0004000000052400ULL && !is_indexed &&
+                          regs.pipeline.num_vertices != 0 && regs.pipeline.num_vertices <= 128 &&
+                          Common::Hacks::g_draw_lookup_reuse.load(std::memory_order_relaxed) &&
+                          regs.pipeline.use_gs == Pica::PipelineRegs::UseGS::No &&
+                          !regs.framebuffer.IsShadowRendering() &&
+                          instance.GetMinVertexStrideAlignment() == 1;
+    const s32 loader_index = eligible ? SingleLoader(regs.pipeline) : -1;
+    if (loader_index >= 0 && TryReuseDraw(loader_index)) {
+        return true;
+    }
+    reuse.tracking = loader_index >= 0;
+    if (reuse.tracking) {
+        reuse.position = {};
+        reuse.feedback = false;
+    }
+    reuse.loader = -1;
+
     if (regs.pipeline.use_gs != Pica::PipelineRegs::UseGS::No) {
         if (regs.pipeline.gs_config.mode != Pica::PipelineRegs::GSMode::Point) {
             return false;
@@ -450,6 +620,7 @@ bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed) {
     // Vertex data setup might involve scheduler flushes so perform it
     // early to avoid invalidating our state in the middle of the draw.
     vertex_info = AnalyzeVertexArray(is_indexed, instance.GetMinVertexStrideAlignment());
+    PrepareSparseUpload(is_indexed);
     SetupVertexArray();
 
     if (!SetupVertexShader()) {
@@ -459,7 +630,14 @@ bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed) {
         return false;
     }
 
-    return Draw(true, is_indexed);
+    const bool result = Draw(true, is_indexed);
+    if (reuse.tracking && result && reuse.position.second != 0 && !reuse.feedback &&
+        pipeline_info.state.vertex_layout.binding_count == 2) {
+        reuse.loader = loader_index;
+        reuse.breaks = pica.draw_merge_breaks;
+        reuse.generation = res_cache.MutationGeneration();
+    }
+    return result;
 }
 
 bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
@@ -474,7 +652,8 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
 
     const DrawParams params = {
         .vertex_count = regs.pipeline.num_vertices,
-        .vertex_offset = -static_cast<s32>(vertex_info.vs_input_index_min),
+        .vertex_offset =
+            sparse_indices.empty() ? -static_cast<s32>(vertex_info.vs_input_index_min) : 0,
         .binding_count = pipeline_info.state.vertex_layout.binding_count,
         .bindings = binding_offsets,
         .is_indexed = is_indexed,
@@ -492,6 +671,9 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
         }
     });
 
+    if (reuse.tracking) {
+        reuse.position = scheduler.Position();
+    }
     return true;
 }
 
@@ -507,7 +689,9 @@ void RasterizerVulkan::SetupIndexArray() {
 
     auto [index_ptr, index_offset, _] = stream_buffer.Map(index_buffer_size, 2);
 
-    if (index_u8 && !native_u8) {
+    if (!sparse_indices.empty()) {
+        std::memcpy(index_ptr, sparse_indices.data(), index_buffer_size);
+    } else if (index_u8 && !native_u8) {
         u16* index_ptr_u16 = reinterpret_cast<u16*>(index_ptr);
         for (u32 i = 0; i < regs.pipeline.num_vertices; i++) {
             index_ptr_u16[i] = index_data[i];
@@ -525,6 +709,8 @@ void RasterizerVulkan::SetupIndexArray() {
 }
 
 void RasterizerVulkan::DrawTriangles() {
+    reuse.loader = -1;
+    reuse.tracking = false;
     if (vertex_batch.empty()) {
         return;
     }
@@ -650,6 +836,7 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer) {
         if (texture_index == 0) {
             switch (texture.config.type.Value()) {
             case TextureType::Shadow2D: {
+                reuse.feedback = true;
                 Surface& surface = res_cache.GetTextureSurface(texture);
                 Sampler& sampler = res_cache.GetSampler(texture.config);
                 surface.flags |= VideoCore::SurfaceFlagBits::ShadowSource;
@@ -658,10 +845,12 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer) {
                 continue;
             }
             case TextureType::ShadowCube: {
+                reuse.feedback = true;
                 BindShadowCube(texture, texture_set);
                 continue;
             }
             case TextureType::TextureCube: {
+                reuse.feedback = true;
                 BindTextureCube(texture, texture_set);
                 continue;
             }
@@ -675,6 +864,11 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer) {
         Sampler& sampler = res_cache.GetSampler(texture.config);
         const vk::ImageView color_view = framebuffer->ImageView(SurfaceType::Color);
         const bool is_feedback_loop = color_view == surface.FramebufferView();
+        if (reuse.tracking &&
+            (is_feedback_loop ||
+             framebuffer->ImageView(SurfaceType::Depth) == surface.FramebufferView())) {
+            reuse.feedback = true;
+        }
         const vk::ImageView texture_view =
             is_feedback_loop ? surface.CopyImageView() : surface.ImageView();
         update_queue.AddImageSampler(texture_set, texture_index, 0, texture_view, sampler.Handle());
@@ -999,6 +1193,7 @@ void RasterizerVulkan::UploadUniforms(bool accelerate_draw) {
 }
 
 void RasterizerVulkan::SwitchDiskResources(u64 title_id) {
+    reuse = {};
     std::atomic_bool stop_loading = false;
 
     if (switch_disk_resources_callback) {
@@ -1006,6 +1201,7 @@ void RasterizerVulkan::SwitchDiskResources(u64 title_id) {
     }
 
     pipeline_cache.SetAccurateMul(accurate_mul);
+    runtime.SetPackedColorCopy(UsePackedColorCopy(instance, title_id));
     pipeline_cache.SwitchCache(title_id, stop_loading, switch_disk_resources_callback);
 
     if (switch_disk_resources_callback) {

@@ -7,6 +7,7 @@
 #include "common/archives.h"
 #include "common/hacks/hack_manager.h"
 #include "common/microprofile.h"
+#include "common/settings.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/hle/service/gsp/gsp_gpu.h"
@@ -824,7 +825,11 @@ void GPU::ApplyPerProgramSettings(u64 program_ID) {
     // Simulated GPU timings off — see HackType::DISABLE_GPU_TIMING_SIM.
     auto gpu_timing_hack = Common::Hacks::hack_manager.GetHack(
         Common::Hacks::HackType::DISABLE_GPU_TIMING_SIM, program_ID);
-    bool disable_gpu_timing_sim = false;
+    // FIFA Soccer 13 waits on GPU completion before advancing its match.
+    // The extra simulated latency costs it a VBlank on most frames in Vulkan.
+    bool disable_gpu_timing_sim =
+        program_ID == 0x00040000000A2900ULL &&
+        Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::Vulkan;
     if (gpu_timing_hack) {
         switch (gpu_timing_hack->mode) {
         case Common::Hacks::HackAllowMode::FORCE:

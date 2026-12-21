@@ -2,17 +2,23 @@
 // Licensed under GPLv2 or any later version
 // Refer to the license.txt file included.
 
+#include <algorithm>
 #include <boost/serialization/unique_ptr.hpp>
 #include "common/archives.h"
 #include "common/logging/log.h"
+#include "common/settings.h"
 #include "core/core.h"
+#include "core/core_timing.h"
 #include "core/file_sys/errors.h"
 #include "core/file_sys/file_backend.h"
+#include "core/file_sys/ivfc_archive.h"
 #include "core/hle/ipc_helpers.h"
 #include "core/hle/kernel/client_port.h"
 #include "core/hle/kernel/client_session.h"
 #include "core/hle/kernel/event.h"
+#include "core/hle/kernel/process.h"
 #include "core/hle/kernel/server_session.h"
+#include "core/hle/kernel/thread.h"
 #include "core/hle/service/fs/file.h"
 
 SERIALIZE_EXPORT_IMPL(Service::FS::File)
@@ -120,14 +126,27 @@ void File::Read(Kernel::HLERequestContext& ctx) {
     async_data->length = length;
     async_data->offset = offset;
     async_data->cache_ready = backend->CacheReady(offset, length);
-    const bool really_async = !async_data->cache_ready;
+
+    // Splinter Cell 3D (USA) can stall or crash loading Lighthouse when
+    // host I/O timing varies. Schedule its uncached game-card reads on the
+    // emulated clock, retaining the two-slice minimum from ScheduleEvent.
+    s64 minimum_delay_ns = 0;
+    if (!async_data->cache_ready &&
+        Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::Vulkan) {
+        const auto process = ctx.ClientThread()->owner_process.lock();
+        if (process && process->codeset && process->codeset->program_id == 0x0004000000040100ULL &&
+            dynamic_cast<FileSys::IVFCFile*>(backend.get()) != nullptr) {
+            minimum_delay_ns = cyclesToNs(2 * Core::Timing::MAX_SLICE_LENGTH);
+        }
+    }
+    const bool really_async = !async_data->cache_ready && minimum_delay_ns == 0;
     if (really_async) {
         async_data->pre_timer = std::chrono::steady_clock::now();
     }
 
     // LOG_DEBUG(Service_FS, "cache={}, offset={}, length={}", cache_ready, offset, length);
     ctx.RunAsync(
-        [this, async_data](Kernel::HLERequestContext& ctx) {
+        [this, async_data, minimum_delay_ns](Kernel::HLERequestContext& ctx) {
             async_data->data = std::make_unique_for_overwrite<u8[]>(async_data->length);
             const auto read =
                 backend->Read(async_data->offset, async_data->length, async_data->data.get());
@@ -140,6 +159,9 @@ void File::Read(Kernel::HLERequestContext& ctx) {
             }
 
             const auto read_delay = static_cast<s64>(backend->GetReadDelayNs(async_data->length));
+            if (minimum_delay_ns != 0) {
+                return std::max(read_delay, minimum_delay_ns);
+            }
             if (!async_data->cache_ready) {
                 const auto time_took = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                            std::chrono::steady_clock::now() - async_data->pre_timer)

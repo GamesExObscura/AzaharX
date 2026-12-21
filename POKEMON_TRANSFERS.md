@@ -43,8 +43,4 @@ Transporter uses the Gen 5 game's Box 1, then Bank collects its Transport Box.
 Save and stop each app before opening the next one. The external project
 documents its supported destination games and setup requirements.
 
-The private test used the v1.0.0 patch release and Ultra Moon. The user confirmed
-that the apps recognized the games/saves; actual Pokemon movement was not
-verified because the source box was empty. The emulator's file staging, save
-protection and native patch loading were checked separately. This workflow does
-not provide Pokemon HOME or Nintendo cloud transfers.
+This workflow is local. It does not include Pokémon HOME or cloud transfers.

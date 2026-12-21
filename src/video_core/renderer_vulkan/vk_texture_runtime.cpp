@@ -323,6 +323,17 @@ bool TextureRuntime::Reinterpret(Surface& source, Surface& dest,
         return true;
     }
 
+    if (gpu_packed_color_copy && copy.src_level == 0 && copy.dst_level == 0 &&
+        copy.src_layer == 0 && copy.dst_layer == 0 && source.Image() != dest.Image() &&
+        source.texture_type != TextureType::CubeMap && dest.texture_type != TextureType::CubeMap &&
+        source.traits.native == instance.GetTraits(src_format).native &&
+        dest.traits.native == instance.GetTraits(dst_format).native &&
+        dest.traits.attachment_support &&
+        ((src_format == PixelFormat::RGB565 && dst_format == PixelFormat::RGB5A1) ||
+         (src_format == PixelFormat::RGB5A1 && dst_format == PixelFormat::RGB565))) {
+        return blit_helper.CopyPackedColor(source, dest, copy);
+    }
+
     if (src_format == PixelFormat::D24S8 && dst_format == PixelFormat::RGBA8) {
         blit_helper.ConvertDS24S8ToRGBA8(source, dest, copy);
     } else {

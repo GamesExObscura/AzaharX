@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // One bounded request from guest IR APIs to an authenticated physical receiver.
 #pragma once
-#include "../shared/IrTransport.h"
+#include "IrTransport.h"
 #include <array>
 #include <chrono>
 #include <cstdint>

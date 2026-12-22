@@ -100,6 +100,12 @@ submodules.
 ## Credits
 
 - **The Azahar team**, and the Citra team before them.
+- **PabloMK7**, for Azahar [PR #2918](https://github.com/azahar-emu/azahar/pull/2918),
+  "Reduce amount of Vulkan pipeline permutations", the shader optimization that
+  reduced Vulkan pipeline counts by up to 97% in upstream testing.
+- **onnie81**, for Azahar [PR #2923](https://github.com/azahar-emu/azahar/pull/2923),
+  "Rework lighting attenuation handling", a follow-up optimization to the
+  lighting calculations.
 - **[Wokann](https://github.com/Wokann/bank_and_mover_offline_patch)** for the
   separate Bank and Transporter offline patches used by the transfer workflow.
 - **Joshua de Reeper** ([deReeperJosh](https://github.com/deReeperJosh)) for

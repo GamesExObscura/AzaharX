@@ -41,6 +41,14 @@ using Kernel::ServerSession;
 
 namespace Service::FS {
 
+// Splinter Cell 3D (USA) can fault loading Lighthouse if host worker timing
+// shifts completion of local file and archive opens. Use the same emulated
+// clock as File::Read for this title. Slow archives still need their worker.
+static bool UseLocalOpenTiming(u64 program_id) {
+    return program_id == 0x0004000000040100ULL &&
+           Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::Vulkan;
+}
+
 void FS_USER::Initialize(Kernel::HLERequestContext& ctx) {
     IPC::RequestParser rp(ctx);
     u32 pid = rp.PopPID();
@@ -67,7 +75,9 @@ void FS_USER::OpenFile(Kernel::HLERequestContext& ctx) {
 
     LOG_DEBUG(Service_FS, "path={}, mode={} attrs={}", file_path.DebugStr(), mode.hex, attributes);
 
-    if (!archives.ArchiveIsSlow(archive_handle) && !Settings::values.async_fs_operations) {
+    if (!archives.ArchiveIsSlow(archive_handle) &&
+        (!Settings::values.async_fs_operations ||
+         UseLocalOpenTiming(GetSessionData(ctx.Session())->program_id))) {
         const auto [file_res, open_timeout_ns] =
             archives.OpenFileFromArchive(archive_handle, file_path, mode, attributes);
         IPC::RequestBuilder rb = rp.MakeBuilder(1, 2);
@@ -152,7 +162,8 @@ void FS_USER::OpenFileDirectly(Kernel::HLERequestContext& ctx) {
 
     u64 program_id = GetSessionData(ctx.Session())->program_id;
 
-    if (!archives.ArchiveIsSlow(archive_id) && !Settings::values.async_fs_operations) {
+    if (!archives.ArchiveIsSlow(archive_id) &&
+        (!Settings::values.async_fs_operations || UseLocalOpenTiming(program_id))) {
         IPC::RequestBuilder rb = rp.MakeBuilder(1, 2);
 
         ResultVal<ArchiveHandle> archive_handle =
@@ -679,7 +690,8 @@ void FS_USER::OpenArchive(Kernel::HLERequestContext& ctx) {
     u64 program_id = slot->program_id;
 
     // Conventional opening
-    if (!archives.ArchiveIsSlow(archive_id) && !Settings::values.async_fs_operations) {
+    if (!archives.ArchiveIsSlow(archive_id) &&
+        (!Settings::values.async_fs_operations || UseLocalOpenTiming(program_id))) {
         IPC::RequestBuilder rb = rp.MakeBuilder(3, 0);
         const ResultVal<ArchiveHandle> handle =
             archives.OpenArchive(archive_id, archive_path, program_id);
@@ -804,7 +816,9 @@ void FS_USER::CloseArchive(Kernel::HLERequestContext& ctx) {
     IPC::RequestParser rp(ctx);
     const auto archive_handle = rp.PopRaw<ArchiveHandle>();
 
-    if (!archives.ArchiveIsSlow(archive_handle) && !Settings::values.async_fs_operations) {
+    if (!archives.ArchiveIsSlow(archive_handle) &&
+        (!Settings::values.async_fs_operations ||
+         UseLocalOpenTiming(GetSessionData(ctx.Session())->program_id))) {
         IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
         rb.Push(archives.CloseArchive(archive_handle));
         return;
